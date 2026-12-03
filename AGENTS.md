@@ -43,3 +43,14 @@ Terakhir dicocokkan: 2026-12-03. Berlaku hanya untuk direktori `/home/terio-op/r
 - Pemeriksaan setelah perubahan kode:
   - Backend: `cd backend && cargo clippy --all-targets -- -D warnings && cargo test`
   - Frontend: `cd frontend && npx tsc --noEmit && npm run lint && npm run build`
+
+## Ponytail — skill wajib untuk semua agent
+
+Sebelum melakukan tugas apa pun di repo ini (coding, review, audit, refactor,
+fix), baca dulu `ponytail/AGENT.md`. File itu me-routing agent ke skill
+Ponytail yang sesuai dengan yang user minta (lihat tabel routing di sana):
+skill inti di `ponytail/skills/ponytail/SKILL.md`, review di
+`ponytail/skills/ponytail-review/SKILL.md`, audit di
+`ponytail/skills/ponytail-audit/SKILL.md`, dan seterusnya. Baca file skillnya
+sampai selesai sebelum bertindak, dan tandai shortcut yang disengaja dengan
+komentar `shortcut: <batasnya>, <kapan harus diperbaiki>`.
