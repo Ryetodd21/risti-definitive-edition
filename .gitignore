@@ -1,0 +1,38 @@
+# Rust build artifacts
+/target/
+backend/target/
+**/*.rs.bk
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+
+# SQLite database files (local data, never committed)
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+backend/data/*.db-journal
+
+# Uploaded files (local data, never committed)
+backend/data/uploads/
+
+# Logs
+*.log
+logs/
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+
+# Local env overrides (machine-specific, not committed)
+.env.local
+.env.*.local
+
+# NOTE: .env.production is intentionally NOT ignored. This repo is
+# private, and production env is kept in git on purpose.
+# Keep this repository private.

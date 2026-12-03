@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+:root {
+  --saic-black: #000000;
+  --saic-white: #ffffff;
+  --saic-paper: #fafafa;
+  --saic-muted: #ededed;
+  --saic-border: #dfdfdf;
+  --saic-slate: #5d6966;
+  --saic-cyan: #00a1ca;
+  --saic-yellow: #f7dc05;
+  --saic-chartreuse: #e1e327;
+  --saic-magenta: #ec0b88;
+  --saic-coral: #ff7175;
+  --saic-teal: #00b0ab;
+  --saic-marigold: #f99d1e;
+  --saic-vermilion: #ef4123;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--saic-cyan);
+    outline-offset: 2px;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display), var(--font-sans), sans-serif;
+}
+
+.saic-container {
+  width: 100%;
+  max-width: 1380px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: clamp(1.25rem, 3vw, 3rem);
+  padding-right: clamp(1.25rem, 3vw, 3rem);
+}
+
+.eyebrow-bar {
+  position: relative;
+  display: inline-block;
+  padding-top: 0.65rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.eyebrow-bar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 2.5rem;
+  height: 3px;
+  background-color: currentColor;
+}
+
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(12px, -10px, 0) scale(1.03);
+  }
+}
+
+.hero-kinetic-layer {
+  animation: floatSlow 14s ease-in-out infinite;
+}
+
+.hero-kinetic-paused {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .hero-kinetic-layer {
+    animation: none !important;
+  }
+}

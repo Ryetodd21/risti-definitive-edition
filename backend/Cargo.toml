@@ -1,0 +1,20 @@
+[package]
+name = "risti-definitive-backend"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
+# Admin systems (Sekum + Bendum): SQLite persistence, bcrypt passwords,
+# random session tokens, and date handling for the dashboard.
+rusqlite = { version = "0.32", features = ["bundled"] }
+bcrypt = "0.17"
+rand = "0.9"
+chrono = "0.4"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
