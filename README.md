@@ -34,7 +34,7 @@ Academic and editorial web platform built with **Next.js (App Router, TypeScript
 
 ## Architecture & Expected Scale
 
-- **Backend (`backend/`)**: Single-process Axum 0.8 HTTP server serving immutable catalog JSON and a bounded in-memory admissions inquiry store (`MAX_INQUIRIES = 500`, `DefaultBodyLimit = 64 KiB`). The admin systems (Sekum & Bendum) persist in SQLite (`backend/data/risti.db`, created automatically on first run) with bcrypt-hashed passwords and Bearer session tokens. Assumed load: moderate single-instance public showcase & admissions inquiry traffic.
+- **Backend (`backend/`)**: Single-process Axum 0.8 HTTP server serving immutable catalog JSON and admissions inquiries persisted in SQLite (bounded store, `MAX_INQUIRIES = 500`, `DefaultBodyLimit = 64 KiB`). The admin systems (Sekum & Bendum) persist in SQLite (`backend/data/risti.db`, created automatically on first run) with bcrypt-hashed passwords and Bearer session tokens. Assumed load: moderate single-instance public showcase & admissions inquiry traffic.
 - **Frontend (`frontend/`)**: Next.js 16 App Router SSR (`force-dynamic`) fetching backend endpoints via `API_INTERNAL_URL` (default `http://127.0.0.1:8080`) and proxying browser `/api/*` requests through `next.config.ts` rewrites.
 
 ## Setup from Scratch
@@ -168,7 +168,8 @@ Open `http://127.0.0.1:3005/`.
 - `GET /api/events?category=&q=` and `GET /api/events/{slug}` — Events list & detail
 - `GET /api/news?category=&q=` and `GET /api/news/{slug}` — News archive & detail
 - `GET /api/search?q=` — Cross-catalog live search (`400` if `q` exceeds 120 chars)
-- `POST /api/inquiries` — Validated prospectus/inquiry submission (`201 Created`, `400 Bad Request` on invalid fields, `429` when bounded store reaches 500 records)
+- `POST /api/inquiries` — Validated prospectus/inquiry submission, persisted in SQLite (`201 Created`, `400 Bad Request` on invalid fields, `429` when the 500-record store is full). Admins can list them at `GET /api/admin/inquiries`.
+- `GET /api/absen/{token}` and `POST /api/absen/{token}` — Public self-service absen via a QR/token link (no login). See the Admin API section below.
 
 ### Admin API — Sekum & Bendum (login required)
 
@@ -177,8 +178,12 @@ All admin routes live under `/api/admin/...` and require
 Roles: `admin`, `sekum`, `bendum`, `ketua`, `anggota`.
 
 - **Auth & users:** login/logout/me/change-password, register users, list/patch users (admin only).
-- **Sekum (Administrasi):** surat masuk & keluar (auto numbering + disposisi), template surat (with `{{variables}}` rendering), proker & kegiatan & jadwal, absensi + rekap/CSV, inventaris (+ peminjaman/pengembalian), pedoman (versioned).
-- **Bendum (Perbendaharaan):** kas umum (integer rupiah, saldo computed, cancellation keeps the row), RAB per proker (approval flow; bendum/admin/ketua only), arsip, OFA "One For All" (inflows + configurable nominal/persen distributions + reconciliation), SPJ per proker (JSON + CSV; PDF deferred), laporan per proker & laporan bendahara (JSON + CSV), dashboard (saldo kas, kalender kegiatan, over-budget warnings).
+- **Sekum (Administrasi):** surat masuk & keluar (auto numbering + disposisi), template surat (with `{{variables}}` rendering), proker & kegiatan & jadwal, absensi + rekap/CSV, QR / self-service absen (tokenised link + SVG QR, window opens at kegiatan start and closes 2 hours after it ends by default), inventaris (+ peminjaman/pengembalian), pedoman (versioned).
+- **Bendum (Perbendaharaan):** kas umum (integer rupiah, saldo computed, cancellation keeps the row), RAB per proker (approval flow; bendum/admin/ketua only), arsip, OFA "One For All" (inflows + configurable nominal/persen distributions + reconciliation + named split-rule presets under `/api/admin/ofa/aturan`, presets start empty), SPJ per proker (JSON + CSV + PDF via `GET /api/admin/spj/{id}/unduh?format=pdf`), laporan per proker & laporan bendahara (JSON + CSV), dashboard (saldo kas, kalender kegiatan, over-budget warnings).
+
+The QR absen link encodes `{PUBLIC_BASE_URL}/api/absen/{token}` — set
+`PUBLIC_BASE_URL` to the origin participants actually open (default
+`http://localhost:3005`) so the QR code scans to a working URL.
 
 Full endpoint list, role matrix, data model, and deferred items:
 [`backend/IMPLEMENTATION.md`](backend/IMPLEMENTATION.md).
@@ -194,5 +199,7 @@ cd frontend && npx tsc --noEmit && npm run lint && npm run build
 ```
 
 All commands above were verified on 2026-12-03 (backend clippy clean,
-18 tests passing; frontend `npm install`, `tsc`, `lint`, and `build`
-all exit 0).
+23 tests passing; frontend `npm install`, `tsc`, `lint`, and `build`
+all exit 0). A 38-check live end-to-end run on a throwaway database
+also passed on 2026-12-03 (SPJ PDF, QR absen, OFA presets, inquiry
+persistence across restart).

@@ -16,8 +16,56 @@ use rusqlite::{Connection, params};
 
 use crate::common::epoch_seconds;
 
-/// Current schema version. Bump when adding a migration to `MIGRATIONS`.
-const SCHEMA_VERSION: i64 = 1;
+/// Migration v2 (2026-12-03, deferred items):
+/// - `inquiries`: admissions inquiries moved out of the in-memory store
+///   (they were lost on every restart) into SQLite.
+/// - `absen_links`: one row per QR / self-service absen link for a
+///   kegiatan; the token is random and unguessable.
+/// - `ofa_rule_presets` + `ofa_preset_items`: named OFA split-rule
+///   presets (nominal or persen allocations). Presets start empty —
+///   no fixed split is assumed.
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS inquiries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    level TEXT NOT NULL,
+    program TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    created_at_epoch_s INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inquiries_email ON inquiries(email);
+CREATE TABLE IF NOT EXISTS absen_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kegiatan_id INTEGER NOT NULL REFERENCES kegiatan(id),
+    token TEXT NOT NULL UNIQUE,
+    berlaku_sampai_epoch INTEGER NOT NULL,
+    dibuat_oleh INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_absen_links_token ON absen_links(token);
+CREATE INDEX IF NOT EXISTS idx_absen_links_kegiatan ON absen_links(kegiatan_id);
+CREATE TABLE IF NOT EXISTS ofa_rule_presets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nama TEXT NOT NULL UNIQUE,
+    keterangan TEXT NOT NULL DEFAULT '',
+    dibuat_oleh INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ofa_preset_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    preset_id INTEGER NOT NULL REFERENCES ofa_rule_presets(id) ON DELETE CASCADE,
+    penerima TEXT NOT NULL,
+    proker_id INTEGER REFERENCES proker(id),
+    mode TEXT NOT NULL DEFAULT 'nominal',
+    persen REAL,
+    jumlah INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ofa_preset_items_preset ON ofa_preset_items(preset_id);
+"#;
+
+const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -312,22 +360,26 @@ impl Db {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run pending migrations. Safe to call on every startup.
+    /// Run pending migrations. Safe to call on every startup; each
+    /// version is applied once, in order, so an existing v1 database
+    /// picks up v2 without losing data.
     pub fn migrate(&self) -> Result<(), rusqlite::Error> {
         let conn = self.lock();
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
-                params![SCHEMA_VERSION],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        if applied == 0 {
-            conn.execute_batch(MIGRATION_V1)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![SCHEMA_VERSION, epoch_seconds() as i64],
-            )?;
+        for (version, sql) in MIGRATIONS {
+            let applied: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+                    params![version],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if applied == 0 {
+                conn.execute_batch(sql)?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, epoch_seconds() as i64],
+                )?;
+            }
         }
         Ok(())
     }

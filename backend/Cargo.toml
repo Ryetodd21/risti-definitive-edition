@@ -15,6 +15,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 bcrypt = "0.17"
 rand = "0.9"
 chrono = "0.4"
+# Deferred items (2026-12-03): PDF output for SPJ, and QR codes for
+# self-service absen. printpdf is pure Rust; qrcode is used with the
+# svg feature only (no `image` crate) so the QR is returned as SVG.
+printpdf = "0.7"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

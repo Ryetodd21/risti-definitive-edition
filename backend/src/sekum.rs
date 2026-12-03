@@ -5,16 +5,23 @@
 //! (ketua/bendum read-only here; anggota reads kegiatan/pedoman only
 //! through the shared endpoints in `admin.rs`).
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Datelike;
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone};
+use qrcode::QrCode;
+use qrcode::render::svg;
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthUser, ROLE_ADMIN, ROLE_SEKUM, require_roles};
-use crate::common::{ApiResult, Pagination, clean, csv_escape, db_err, epoch_seconds, err_response, valid_date};
+use crate::common::{
+    ApiResult, Pagination, clean, csv_escape, db_err, epoch_seconds, err_response, hex_token,
+    valid_date,
+};
 use crate::routes::AppState;
 
 pub fn sekum_router() -> Router<AppState> {
@@ -31,6 +38,8 @@ pub fn sekum_router() -> Router<AppState> {
         .route("/api/admin/kegiatan/{id}/absen", get(list_absen).post(create_absen))
         .route("/api/admin/kegiatan/{id}/absen/rekap", get(rekap_absen))
         .route("/api/admin/kegiatan/{id}/absen.csv", get(absen_csv))
+        .route("/api/admin/kegiatan/{id}/absen/qr", get(get_absen_qr).post(create_absen_qr))
+        .route("/api/admin/kegiatan/{id}/absen/qr.svg", get(absen_qr_svg))
         .route("/api/admin/absen/{id}", axum::routing::patch(patch_absen))
         .route("/api/admin/inventaris", get(list_inventaris).post(create_inventaris))
         .route("/api/admin/inventaris/{id}", get(get_inventaris).patch(patch_inventaris))
@@ -40,6 +49,14 @@ pub fn sekum_router() -> Router<AppState> {
         .route("/api/admin/pedoman", get(list_pedoman).post(create_pedoman))
         .route("/api/admin/pedoman/{id}", get(get_pedoman).patch(patch_pedoman))
         .route("/api/admin/pedoman/{id}/versi-baru", post(pedoman_versi_baru))
+}
+
+/// Public (no login) self-service absen routes. These are merged into the
+/// PUBLIC router in `routes.rs`, not the admin router — the whole point
+/// is that participants can submit attendance from a QR link without an
+/// account.
+pub fn public_absen_router() -> Router<AppState> {
+    Router::new().route("/api/absen/{token}", get(get_absen_link).post(submit_absen))
 }
 
 fn write_roles() -> [&'static str; 2] {
@@ -1019,6 +1036,427 @@ async fn absen_csv(
 }
 
 // ---------------------------------------------------------------------------
+// QR / self-service absen
+// ---------------------------------------------------------------------------
+//
+// A sekum/admin generates one tokenised link per kegiatan. The link is
+// encoded as a real QR code (SVG) and can be opened without a login.
+// Times are interpreted as WIB (Asia/Jakarta, UTC+7): the absen window
+// opens at the kegiatan's start and closes `tutup_setelah_jam` hours
+// after it ends (default 2 hours, configurable per link).
+// A name can only be submitted once per kegiatan through the public
+// link — a duplicate is 409 (sekum can still correct it via the admin
+// absen endpoints). Every self-service submission is audit-logged with
+// no user id (`dicatat_oleh = 0` on the row).
+
+/// Kegiatan times are WIB.
+const WIB_OFFSET_SECS: i64 = 7 * 3600;
+
+/// (opens_at, ends_at) as epoch seconds for a kegiatan row.
+fn kegiatan_window(tanggal: &str, jam_mulai: &str, jam_selesai: &str) -> Option<(i64, i64)> {
+    let date = NaiveDate::parse_from_str(tanggal, "%Y-%m-%d").ok()?;
+    let tz = FixedOffset::east_opt(WIB_OFFSET_SECS as i32)?;
+    let start_time = if jam_mulai.trim().is_empty() {
+        NaiveTime::from_hms_opt(0, 0, 0)?
+    } else {
+        NaiveTime::parse_from_str(jam_mulai.trim(), "%H:%M").ok()?
+    };
+    let start = tz
+        .from_local_datetime(&date.and_time(start_time))
+        .single()?
+        .timestamp();
+    let end = if jam_selesai.trim().is_empty() {
+        start + 2 * 3600
+    } else {
+        let end_time = NaiveTime::parse_from_str(jam_selesai.trim(), "%H:%M").ok()?;
+        let e = tz
+            .from_local_datetime(&date.and_time(end_time))
+            .single()?
+            .timestamp();
+        if e <= start {
+            start + 2 * 3600
+        } else {
+            e
+        }
+    };
+    Some((start, end))
+}
+
+/// Current time as "HH:MM" in WIB.
+fn wib_hhmm(epoch: i64) -> String {
+    let mins = (epoch + WIB_OFFSET_SECS).div_euclid(60).rem_euclid(24 * 60);
+    format!("{:02}:{:02}", mins / 60, mins % 60)
+}
+
+/// Base URL baked into QR codes. Override with `PUBLIC_BASE_URL`
+/// (the origin participants actually open, e.g. the frontend URL).
+fn public_base_url() -> String {
+    std::env::var("PUBLIC_BASE_URL")
+        .unwrap_or_else(|_| "http://localhost:3005".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn absen_url_for(token: &str) -> String {
+    format!("{}/api/absen/{token}", public_base_url())
+}
+
+fn qr_svg_for(url: &str) -> Result<String, String> {
+    let code = QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(code
+        .render::<svg::Color>()
+        .min_dimensions(240, 240)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#ffffff"))
+        .build())
+}
+
+#[derive(Debug, Serialize)]
+pub struct AbsenLinkOut {
+    pub id: i64,
+    pub kegiatan_id: i64,
+    pub kegiatan_nama: String,
+    pub token: String,
+    pub absen_url: String,
+    pub qr_svg: String,
+    pub dibuka_pada_epoch: i64,
+    pub berlaku_sampai_epoch: i64,
+    pub dibuat_oleh: i64,
+    pub created_at: i64,
+}
+
+fn absen_link_out(
+    conn: &rusqlite::Connection,
+    link_id: i64,
+    kegiatan_nama: &str,
+    dibuka_pada_epoch: i64,
+) -> Result<AbsenLinkOut, rusqlite::Error> {
+    let (kegiatan_id, token, berlaku_sampai_epoch, dibuat_oleh, created_at): (
+        i64,
+        String,
+        i64,
+        i64,
+        i64,
+    ) = conn.query_row(
+        "SELECT kegiatan_id, token, berlaku_sampai_epoch, dibuat_oleh, created_at FROM absen_links WHERE id = ?1",
+        params![link_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let absen_url = absen_url_for(&token);
+    let qr_svg = qr_svg_for(&absen_url).unwrap_or_default();
+    Ok(AbsenLinkOut {
+        id: link_id,
+        kegiatan_id,
+        kegiatan_nama: kegiatan_nama.to_string(),
+        token,
+        absen_url,
+        qr_svg,
+        dibuka_pada_epoch,
+        berlaku_sampai_epoch,
+        dibuat_oleh,
+        created_at,
+    })
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AbsenQrInput {
+    /// Hours after the kegiatan ends until the link closes (default 2).
+    pub tutup_setelah_jam: Option<f64>,
+    /// When true, always create a fresh token instead of reusing the
+    /// still-valid one.
+    #[serde(default)]
+    pub regenerate: bool,
+}
+
+async fn create_absen_qr(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(kegiatan_id): Path<i64>,
+    Json(input): Json<AbsenQrInput>,
+) -> ApiResult<(StatusCode, Json<AbsenLinkOut>)> {
+    require_roles(&auth, &write_roles())?;
+    let tutup_setelah_jam = input.tutup_setelah_jam.unwrap_or(2.0).clamp(0.0, 72.0);
+    let now = epoch_seconds() as i64;
+    let (out, created) = {
+        let conn = state.db.lock();
+        let (nama, tanggal, jam_mulai, jam_selesai, status): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT nama, tanggal, jam_mulai, jam_selesai, status FROM kegiatan WHERE id = ?1",
+                params![kegiatan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(db_err)?;
+        if status == "batal" {
+            return Err(err_response(
+                StatusCode::CONFLICT,
+                "Kegiatan is cancelled; no absen link can be created.",
+                vec![],
+            ));
+        }
+        let (buka, selesai) = kegiatan_window(&tanggal, &jam_mulai, &jam_selesai).ok_or_else(|| {
+            err_response(
+                StatusCode::BAD_REQUEST,
+                "Kegiatan has an invalid tanggal or jam.",
+                vec!["tanggal".to_string()],
+            )
+        })?;
+        let tutup = selesai + (tutup_setelah_jam * 3600.0) as i64;
+        if !input.regenerate {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM absen_links WHERE kegiatan_id = ?1 AND berlaku_sampai_epoch > ?2 ORDER BY id DESC LIMIT 1",
+                    params![kegiatan_id, now],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(link_id) = existing {
+                let out = absen_link_out(&conn, link_id, &nama, buka).map_err(db_err)?;
+                return Ok((StatusCode::OK, Json(out)));
+            }
+        }
+        let token = format!("abs_{}", hex_token(24));
+        conn.execute(
+            "INSERT INTO absen_links (kegiatan_id, token, berlaku_sampai_epoch, dibuat_oleh, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![kegiatan_id, token, tutup, auth.id, now],
+        )
+        .map_err(db_err)?;
+        let link_id = conn.last_insert_rowid();
+        let out = absen_link_out(&conn, link_id, &nama, buka).map_err(db_err)?;
+        (out, true)
+    };
+    state.db.audit(
+        Some(auth.id),
+        "absen.qr_create",
+        "kegiatan",
+        kegiatan_id,
+        &format!("token={}", out.token),
+    );
+    Ok((
+        if created { StatusCode::CREATED } else { StatusCode::OK },
+        Json(out),
+    ))
+}
+
+async fn get_absen_qr(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(kegiatan_id): Path<i64>,
+) -> ApiResult<Json<AbsenLinkOut>> {
+    let now = epoch_seconds() as i64;
+    let out = {
+        let conn = state.db.lock();
+        let (nama, tanggal, jam_mulai, jam_selesai): (String, String, String, String) = conn
+            .query_row(
+                "SELECT nama, tanggal, jam_mulai, jam_selesai FROM kegiatan WHERE id = ?1",
+                params![kegiatan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(db_err)?;
+        let (buka, _selesai) =
+            kegiatan_window(&tanggal, &jam_mulai, &jam_selesai).unwrap_or((0, 0));
+        let link_id: i64 = conn
+            .query_row(
+                "SELECT id FROM absen_links WHERE kegiatan_id = ?1 AND berlaku_sampai_epoch > ?2 ORDER BY id DESC LIMIT 1",
+                params![kegiatan_id, now],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        absen_link_out(&conn, link_id, &nama, buka).map_err(db_err)?
+    };
+    Ok(Json(out))
+}
+
+async fn absen_qr_svg(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(kegiatan_id): Path<i64>,
+) -> ApiResult<Response> {
+    let now = epoch_seconds() as i64;
+    let token: String = {
+        let conn = state.db.lock();
+        conn.query_row(
+            "SELECT token FROM absen_links WHERE kegiatan_id = ?1 AND berlaku_sampai_epoch > ?2 ORDER BY id DESC LIMIT 1",
+            params![kegiatan_id, now],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?
+    };
+    let svg = qr_svg_for(&absen_url_for(&token))
+        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to render QR code: {e}"), vec![]))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .body(Body::from(svg))
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build QR response.", vec![]))
+}
+
+#[derive(Debug, Serialize)]
+pub struct AbsenLinkInfo {
+    pub token: String,
+    pub kegiatan_id: i64,
+    pub kegiatan_nama: String,
+    pub tanggal: String,
+    pub jam_mulai: String,
+    pub jam_selesai: String,
+    pub terbuka: bool,
+    pub dibuka_pada_epoch: i64,
+    pub berlaku_sampai_epoch: i64,
+    pub sekarang_epoch: i64,
+}
+
+async fn get_absen_link(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> ApiResult<Json<AbsenLinkInfo>> {
+    let now = epoch_seconds() as i64;
+    let info = {
+        let conn = state.db.lock();
+        let (kegiatan_id, berlaku_sampai_epoch): (i64, i64) = conn
+            .query_row(
+                "SELECT kegiatan_id, berlaku_sampai_epoch FROM absen_links WHERE token = ?1",
+                params![token],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| {
+                err_response(StatusCode::NOT_FOUND, "Absen link not found.", vec![])
+            })?;
+        let (nama, tanggal, jam_mulai, jam_selesai, status): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT nama, tanggal, jam_mulai, jam_selesai, status FROM kegiatan WHERE id = ?1",
+                params![kegiatan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(db_err)?;
+        let (buka, _selesai) =
+            kegiatan_window(&tanggal, &jam_mulai, &jam_selesai).unwrap_or((0, 0));
+        AbsenLinkInfo {
+            token,
+            kegiatan_id,
+            kegiatan_nama: nama,
+            tanggal,
+            jam_mulai,
+            jam_selesai,
+            terbuka: status != "batal" && now >= buka && now <= berlaku_sampai_epoch,
+            dibuka_pada_epoch: buka,
+            berlaku_sampai_epoch,
+            sekarang_epoch: now,
+        }
+    };
+    Ok(Json(info))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SelfAbsenInput {
+    #[serde(default)]
+    pub nama: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+async fn submit_absen(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Json(input): Json<SelfAbsenInput>,
+) -> ApiResult<(StatusCode, Json<AbsenOut>)> {
+    let nama = clean(&input.nama, 120);
+    let status = if input.status.trim().is_empty() {
+        "hadir".to_string()
+    } else {
+        input.status.trim().to_lowercase()
+    };
+    let mut invalid = Vec::new();
+    if !(2..=120).contains(&nama.chars().count()) {
+        invalid.push("nama".to_string());
+    }
+    if !ABSEN_STATUSES.contains(&status.as_str()) {
+        invalid.push("status".to_string());
+    }
+    if !invalid.is_empty() {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid absen fields. Nama 2-120 chars; status must be hadir, izin, sakit, or alpa.",
+            invalid,
+        ));
+    }
+    let now = epoch_seconds() as i64;
+    let item = {
+        let conn = state.db.lock();
+        let (kegiatan_id, berlaku_sampai_epoch): (i64, i64) = conn
+            .query_row(
+                "SELECT kegiatan_id, berlaku_sampai_epoch FROM absen_links WHERE token = ?1",
+                params![token],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| {
+                err_response(StatusCode::NOT_FOUND, "Absen link not found.", vec![])
+            })?;
+        let (tanggal, jam_mulai, jam_selesai, kstatus): (String, String, String, String) = conn
+            .query_row(
+                "SELECT tanggal, jam_mulai, jam_selesai, status FROM kegiatan WHERE id = ?1",
+                params![kegiatan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(db_err)?;
+        if kstatus == "batal" {
+            return Err(err_response(
+                StatusCode::CONFLICT,
+                "Kegiatan is cancelled; absen is closed.",
+                vec![],
+            ));
+        }
+        let (buka, _selesai) =
+            kegiatan_window(&tanggal, &jam_mulai, &jam_selesai).unwrap_or((0, 0));
+        if now < buka {
+            return Err(err_response(
+                StatusCode::CONFLICT,
+                "Absen belum dibuka.",
+                vec![],
+            ));
+        }
+        if now > berlaku_sampai_epoch {
+            return Err(err_response(
+                StatusCode::CONFLICT,
+                "Absen sudah ditutup.",
+                vec![],
+            ));
+        }
+        let already: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM absensi WHERE kegiatan_id = ?1 AND nama = ?2",
+                params![kegiatan_id, nama],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if already > 0 {
+            return Err(err_response(
+                StatusCode::CONFLICT,
+                "Nama sudah tercatat untuk kegiatan ini. Hubungi sekum untuk mengubah.",
+                vec!["nama".to_string()],
+            ));
+        }
+        conn.execute(
+            "INSERT INTO absensi (kegiatan_id, nama, status, waktu, dicatat_oleh, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            params![kegiatan_id, nama, status, wib_hhmm(now), now],
+        )
+        .map_err(db_err)?;
+        conn.query_row(
+            "SELECT id, kegiatan_id, nama, status, waktu, dicatat_oleh, created_at, updated_at FROM absensi WHERE kegiatan_id = ?1 AND nama = ?2",
+            params![kegiatan_id, nama],
+            absen_from_row,
+        )
+        .map_err(db_err)?
+    };
+    state.db.audit(
+        None,
+        "absen.self_service",
+        "absensi",
+        item.id,
+        &format!("{}={} via token", nama, status),
+    );
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+// ---------------------------------------------------------------------------
 // Inventaris
 // ---------------------------------------------------------------------------
 
@@ -1674,5 +2112,129 @@ mod tests {
         assert_eq!(rekap["total"], 3);
         assert_eq!(rekap["hadir"], 2);
         assert_eq!(rekap["izin"], 1);
+    }
+
+    #[tokio::test]
+    async fn absen_qr_self_service_flow() {
+        use chrono::{Duration, Utc};
+        let state = AppState::new(crate::data::build_catalog());
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+        let token = login_admin(&app).await;
+        let today = (Utc::now() + Duration::hours(7)).format("%Y-%m-%d").to_string();
+        let (_, keg) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/kegiatan",
+                    &token,
+                    &format!(r#"{{"nama":"Rapat QR","tanggal":"{today}","jam_mulai":"00:00","jam_selesai":"23:59"}}"#),
+                ))
+                .await.unwrap(),
+        )
+        .await;
+        let kid = keg["id"].as_i64().unwrap();
+        let (st_q, qr) = read_json(
+            app.clone()
+                .oneshot(authed("POST", &format!("/api/admin/kegiatan/{kid}/absen/qr"), &token, r#"{}"#))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_q, StatusCode::CREATED);
+        let link_token = qr["token"].as_str().unwrap().to_string();
+        assert!(link_token.starts_with("abs_"));
+        assert!(qr["absen_url"].as_str().unwrap().contains(&format!("/api/absen/{link_token}")));
+        assert!(qr["qr_svg"].as_str().unwrap().contains("<svg"));
+        // Public link info works without a token.
+        let info_req = Request::get(format!("/api/absen/{link_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (st_i, info) = read_json(app.clone().oneshot(info_req).await.unwrap()).await;
+        assert_eq!(st_i, StatusCode::OK);
+        assert_eq!(info["terbuka"], true);
+        // Self-service submit appears in the admin rekap.
+        let submit_req = Request::post(format!("/api/absen/{link_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"nama":"Dewi"}"#))
+            .unwrap();
+        let (st_s, submitted) = read_json(app.clone().oneshot(submit_req).await.unwrap()).await;
+        assert_eq!(st_s, StatusCode::CREATED);
+        assert_eq!(submitted["nama"], "Dewi");
+        assert_eq!(submitted["status"], "hadir");
+        assert_eq!(submitted["dicatat_oleh"], 0);
+        // Duplicate name via the public link is rejected.
+        let dup_req = Request::post(format!("/api/absen/{link_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"nama":"Dewi"}"#))
+            .unwrap();
+        let (st_d, _) = read_json(app.clone().oneshot(dup_req).await.unwrap()).await;
+        assert_eq!(st_d, StatusCode::CONFLICT);
+        let (st_r, rekap) = read_json(app.clone().oneshot(authed("GET", &format!("/api/admin/kegiatan/{kid}/absen/rekap"), &token, "")).await.unwrap()).await;
+        assert_eq!(st_r, StatusCode::OK);
+        assert_eq!(rekap["total"], 1);
+        assert_eq!(rekap["hadir"], 1);
+        // QR image endpoint returns real SVG.
+        let svg_res = app
+            .clone()
+            .oneshot(authed("GET", &format!("/api/admin/kegiatan/{kid}/absen/qr.svg"), &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(svg_res.status(), StatusCode::OK);
+        assert_eq!(
+            svg_res.headers().get("content-type").unwrap().to_str().unwrap(),
+            "image/svg+xml"
+        );
+        let svg_bytes = to_bytes(svg_res.into_body(), 1024 * 1024).await.unwrap();
+        assert!(svg_bytes.starts_with(b"<?xml"));
+        assert!(std::str::from_utf8(&svg_bytes).unwrap().contains("<svg"));
+    }
+
+    #[tokio::test]
+    async fn absen_qr_closed_window_rejects_submission() {
+        use chrono::{Duration, Utc};
+        let state = AppState::new(crate::data::build_catalog());
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+        let token = login_admin(&app).await;
+        let yesterday = (Utc::now() + Duration::hours(7) - Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let (_, keg) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/kegiatan",
+                    &token,
+                    &format!(r#"{{"nama":"Rapat Kemarin","tanggal":"{yesterday}","jam_mulai":"09:00","jam_selesai":"10:00"}}"#),
+                ))
+                .await.unwrap(),
+        )
+        .await;
+        let kid = keg["id"].as_i64().unwrap();
+        let (st_q, qr) = read_json(
+            app.clone()
+                .oneshot(authed("POST", &format!("/api/admin/kegiatan/{kid}/absen/qr"), &token, r#"{}"#))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_q, StatusCode::CREATED);
+        let link_token = qr["token"].as_str().unwrap().to_string();
+        let info_req = Request::get(format!("/api/absen/{link_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (st_i, info) = read_json(app.clone().oneshot(info_req).await.unwrap()).await;
+        assert_eq!(st_i, StatusCode::OK);
+        assert_eq!(info["terbuka"], false);
+        let submit_req = Request::post(format!("/api/absen/{link_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"nama":"Eko"}"#))
+            .unwrap();
+        let (st_s, _) = read_json(app.clone().oneshot(submit_req).await.unwrap()).await;
+        assert_eq!(st_s, StatusCode::CONFLICT);
+        // Unknown token is 404.
+        let bad_req = Request::post("/api/absen/abs_doesnotexist")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"nama":"Eko"}"#))
+            .unwrap();
+        let (st_404, _) = read_json(app.oneshot(bad_req).await.unwrap()).await;
+        assert_eq!(st_404, StatusCode::NOT_FOUND);
     }
 }

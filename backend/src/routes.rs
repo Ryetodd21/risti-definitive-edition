@@ -5,25 +5,28 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::common::db_err;
 use crate::data::{
     AlertItem, EventItem, HomepagePayload, InquiryInput, InquiryRecord, NewsItem, ProgramItem,
     SearchResults, ShellPayload, SiteCatalog,
 };
 use crate::db::Db;
 
-// shortcut: in-memory inquiry store capped at 500 entries; upgrade to SQLite/Postgres when persistence across restarts is required.
+// Admissions inquiries are persisted in SQLite (schema v2) and capped
+// at 500 rows; previously they lived in memory and were lost on restart.
 const MAX_INQUIRIES: usize = 500;
 const MAX_QUERY_CHARS: usize = 120;
 
 #[derive(Clone)]
 pub struct AppState {
     pub catalog: Arc<SiteCatalog>,
-    pub inquiries: Arc<RwLock<Vec<InquiryRecord>>>,
-    /// SQLite database for the admin systems (Sekum + Bendum).
+    /// SQLite database for the admin systems (Sekum + Bendum) and for
+    /// admissions inquiries (persisted since schema v2; previously the
+    /// inquiries lived in an in-memory Vec and were lost on restart).
     pub db: Db,
     /// Directory for uploaded files, relative to the backend working dir.
     pub upload_dir: String,
@@ -39,7 +42,6 @@ impl AppState {
         crate::db::seed_admin(&db);
         Self {
             catalog: Arc::new(catalog),
-            inquiries: Arc::new(RwLock::new(Vec::new())),
             db,
             upload_dir: "data/uploads".to_string(),
         }
@@ -48,7 +50,6 @@ impl AppState {
     pub fn new_with_db(catalog: SiteCatalog, db: Db, upload_dir: String) -> Self {
         Self {
             catalog: Arc::new(catalog),
-            inquiries: Arc::new(RwLock::new(Vec::new())),
             db,
             upload_dir,
         }
@@ -131,6 +132,19 @@ fn epoch_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// Convert a `common::db_err` result into the local `ApiError` type used
+/// by the public routes in this file.
+fn local_db_err(e: rusqlite::Error) -> (StatusCode, Json<ApiError>) {
+    let (status, Json(common_err)) = db_err(e);
+    (
+        status,
+        Json(ApiError {
+            error: common_err.error,
+            fields: common_err.fields,
+        }),
+    )
+}
+
 pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
     let cors = build_cors_layer(cors_origins);
     // The public catalog API keeps its 64 KiB body limit (see AGENTS.md).
@@ -147,6 +161,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/news/{slug}", get(get_news))
         .route("/api/search", get(search_catalog))
         .route("/api/inquiries", post(create_inquiry))
+        .merge(crate::sekum::public_absen_router())
         .layer(DefaultBodyLimit::max(64 * 1024));
     let admin = crate::admin::admin_router().layer(DefaultBodyLimit::max(10 * 1024 * 1024));
     public.merge(admin).layer(cors).with_state(state)
@@ -379,8 +394,11 @@ async fn create_inquiry(
         ));
     }
 
-    let mut store = state.inquiries.write().await;
-    if store.len() >= MAX_INQUIRIES {
+    let store = state.db.lock();
+    let count: i64 = store
+        .query_row("SELECT COUNT(*) FROM inquiries", [], |row| row.get(0))
+        .map_err(local_db_err)?;
+    if count as usize >= MAX_INQUIRIES {
         return Err(err_response(
             StatusCode::TOO_MANY_REQUESTS,
             "Inquiry store capacity reached; please try again later.".to_string(),
@@ -388,16 +406,23 @@ async fn create_inquiry(
         ));
     }
 
+    let created_at = epoch_seconds();
+    store
+        .execute(
+            "INSERT INTO inquiries (name, email, level, program, message, created_at_epoch_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, email, level, program, message, created_at as i64],
+        )
+        .map_err(local_db_err)?;
+    let id = store.last_insert_rowid();
     let record = InquiryRecord {
-        id: (store.len() as u64) + 1,
+        id: id as u64,
         name,
         email,
         level,
         program,
         message,
-        created_at_epoch_s: epoch_seconds(),
+        created_at_epoch_s: created_at,
     };
-    store.push(record.clone());
 
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -592,6 +617,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inquiry_persists_in_db_and_lists_for_admin() {
+        let app = test_app();
+        let valid_req = Request::post("/api/inquiries")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"name":"Sora Tan","email":"sora@studio.edu","level":"graduate","program":"MFA-CA","message":"Studio tour request"}"#,
+            ))
+            .unwrap();
+        let (st_created, created) = read_json(app.clone().oneshot(valid_req).await.unwrap()).await;
+        assert_eq!(st_created, StatusCode::CREATED);
+        assert_eq!(created["id"], 1);
+        // The row is in SQLite, so the admin list sees it (no public
+        // list endpoint exists — admin only).
+        let login_req = Request::post("/api/admin/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"email":"admin@risti.local","password":"RisTI-Admin-Temp-2026!"}"#))
+            .unwrap();
+        let (_, login_body) = read_json(app.clone().oneshot(login_req).await.unwrap()).await;
+        let token = login_body["token"].as_str().unwrap().to_string();
+        let list_req = Request::get("/api/admin/inquiries")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (st_list, list) = read_json(app.clone().oneshot(list_req).await.unwrap()).await;
+        assert_eq!(st_list, StatusCode::OK);
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["email"], "sora@studio.edu");
+        // Without a token the admin list is 401.
+        let anon_req = Request::get("/api/admin/inquiries").body(Body::empty()).unwrap();
+        let (st_anon, _) = read_json(app.oneshot(anon_req).await.unwrap()).await;
+        assert_eq!(st_anon, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn shell_and_category_filters_succeed() {
         let app = test_app();
 
@@ -670,18 +730,16 @@ mod tests {
         assert_eq!(st_bounds, StatusCode::BAD_REQUEST);
         assert_eq!(bounds_body["fields"], serde_json::json!(["program", "message"]));
 
+        // Fill the persisted inquiry store to its 500-row cap, then the
+        // next submission must be rejected with 429.
         {
-            let mut guard = state.inquiries.write().await;
-            for i in 0..MAX_INQUIRIES {
-                guard.push(InquiryRecord {
-                    id: (i as u64) + 1,
-                    name: "Seed".to_string(),
-                    email: "seed@studio.edu".to_string(),
-                    level: "graduate".to_string(),
-                    program: String::new(),
-                    message: String::new(),
-                    created_at_epoch_s: 0,
-                });
+            let conn = state.db.lock();
+            for _ in 0..MAX_INQUIRIES {
+                conn.execute(
+                    "INSERT INTO inquiries (name, email, level, program, message, created_at_epoch_s) VALUES ('Seed', 'seed@studio.edu', 'graduate', '', '', 0)",
+                    [],
+                )
+                .unwrap();
             }
         }
 

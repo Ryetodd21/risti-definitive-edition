@@ -6,6 +6,7 @@ mod data;
 mod db;
 mod routes;
 mod sekum;
+mod spj_pdf;
 
 use std::env;
 use tokio::net::TcpListener;

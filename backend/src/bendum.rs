@@ -9,8 +9,10 @@
 //! bendum/admin/ketua (read). Sekum and anggota get 403. RAB items can
 //! only be edited while the RAB is `draf` or `revisi`.
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{Row, params};
@@ -40,6 +42,14 @@ pub fn bendum_router() -> Router<AppState> {
         .route("/api/admin/ofa/pembagian", get(list_ofa_bagi).post(create_ofa_bagi))
         .route("/api/admin/ofa/pembagian/{id}", axum::routing::patch(patch_ofa_bagi))
         .route("/api/admin/ofa/rekap", get(ofa_rekap))
+        .route("/api/admin/ofa/aturan", get(list_ofa_aturan).post(create_ofa_aturan))
+        .route(
+            "/api/admin/ofa/aturan/{id}",
+            get(get_ofa_aturan)
+                .patch(patch_ofa_aturan)
+                .delete(delete_ofa_aturan),
+        )
+        .route("/api/admin/ofa/aturan/{id}/terapkan", post(terapkan_ofa_aturan))
         .route("/api/admin/proker/{id}/spj", post(generate_spj))
         .route("/api/admin/spj", get(list_spj))
         .route("/api/admin/spj/{id}", get(get_spj))
@@ -1166,6 +1176,381 @@ async fn ofa_rekap(auth: AuthUser, State(state): State<AppState>) -> ApiResult<J
 }
 
 // ---------------------------------------------------------------------------
+// OFA split-rule presets ("aturan")
+// ---------------------------------------------------------------------------
+//
+// A preset is a named set of allocations (recipient/proker, mode
+// nominal or persen) that can be applied to create draft distributions
+// in one step, instead of re-typing the split every time. Presets start
+// EMPTY — no fixed percentage split for RisTI is assumed. When any item
+// uses mode `persen`, the persen values across the preset must sum to
+// exactly 100 (validated server-side).
+
+#[derive(Debug, Serialize)]
+pub struct OfaAturanItemOut {
+    pub id: i64,
+    pub penerima: String,
+    pub proker_id: Option<i64>,
+    pub mode: String,
+    pub persen: Option<f64>,
+    pub jumlah: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OfaAturanOut {
+    pub id: i64,
+    pub nama: String,
+    pub keterangan: String,
+    pub items: Vec<OfaAturanItemOut>,
+    pub dibuat_oleh: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct OfaAturanItemInput {
+    #[serde(default)]
+    pub penerima: String,
+    pub proker_id: Option<i64>,
+    #[serde(default)]
+    pub mode: String,
+    pub persen: Option<f64>,
+    pub jumlah: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OfaAturanInput {
+    #[serde(default)]
+    pub nama: String,
+    #[serde(default)]
+    pub keterangan: String,
+    #[serde(default)]
+    pub items: Vec<OfaAturanItemInput>,
+}
+
+fn aturan_item_from_row(row: &Row) -> rusqlite::Result<OfaAturanItemOut> {
+    Ok(OfaAturanItemOut {
+        id: row.get("id")?,
+        penerima: row.get("penerima")?,
+        proker_id: row.get("proker_id")?,
+        mode: row.get("mode")?,
+        persen: row.get("persen")?,
+        jumlah: row.get("jumlah")?,
+    })
+}
+
+fn load_aturan(conn: &rusqlite::Connection, id: i64) -> Result<OfaAturanOut, rusqlite::Error> {
+    let (nama, keterangan, dibuat_oleh, created_at, updated_at): (String, String, i64, i64, i64) =
+        conn.query_row(
+            "SELECT nama, keterangan, dibuat_oleh, created_at, updated_at FROM ofa_rule_presets WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    let mut stmt = conn.prepare(
+        "SELECT id, penerima, proker_id, mode, persen, jumlah FROM ofa_preset_items WHERE preset_id = ?1 ORDER BY id",
+    )?;
+    let items = stmt
+        .query_map(params![id], aturan_item_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(OfaAturanOut {
+        id,
+        nama,
+        keterangan,
+        items,
+        dibuat_oleh,
+        created_at,
+        updated_at,
+    })
+}
+
+/// Validate preset items. Returns the list of invalid field names
+/// (empty = valid). Persen items must sum to 100 across the preset.
+fn validate_aturan_items(items: &[OfaAturanItemInput]) -> Vec<String> {
+    let mut invalid = Vec::new();
+    if items.is_empty() {
+        invalid.push("items".to_string());
+        return invalid;
+    }
+    let mut persen_total = 0.0f64;
+    let mut has_persen = false;
+    for (i, item) in items.iter().enumerate() {
+        let penerima = item.penerima.trim();
+        let mode = if item.mode.trim().is_empty() {
+            "nominal".to_string()
+        } else {
+            item.mode.trim().to_lowercase()
+        };
+        if !(2..=200).contains(&penerima.chars().count()) {
+            invalid.push(format!("items[{i}].penerima"));
+        }
+        if !matches!(mode.as_str(), "nominal" | "persen") {
+            invalid.push(format!("items[{i}].mode"));
+            continue;
+        }
+        if mode == "nominal" && item.jumlah.is_none_or(|j| j <= 0) {
+            invalid.push(format!("items[{i}].jumlah"));
+        }
+        if mode == "persen" {
+            match item.persen {
+                Some(p) if p > 0.0 && p <= 100.0 => {
+                    has_persen = true;
+                    persen_total += p;
+                }
+                _ => invalid.push(format!("items[{i}].persen")),
+            }
+        }
+    }
+    if has_persen && (persen_total - 100.0).abs() > 0.01 {
+        invalid.push("items.persen_total".to_string());
+    }
+    invalid
+}
+
+fn insert_aturan_items(
+    conn: &rusqlite::Connection,
+    preset_id: i64,
+    items: &[OfaAturanItemInput],
+) -> Result<(), (StatusCode, Json<crate::common::ApiError>)> {
+    for item in items {
+        if let Some(pid) = item.proker_id {
+            conn.query_row(
+                "SELECT id FROM proker WHERE id = ?1",
+                params![pid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|_| {
+                err_response(
+                    StatusCode::BAD_REQUEST,
+                    "proker_id does not exist.",
+                    vec!["proker_id".to_string()],
+                )
+            })?;
+        }
+        let mode = if item.mode.trim().is_empty() {
+            "nominal".to_string()
+        } else {
+            item.mode.trim().to_lowercase()
+        };
+        conn.execute(
+            "INSERT INTO ofa_preset_items (preset_id, penerima, proker_id, mode, persen, jumlah) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![preset_id, clean(&item.penerima, 200), item.proker_id, mode, item.persen, item.jumlah],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+async fn create_ofa_aturan(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(input): Json<OfaAturanInput>,
+) -> ApiResult<(StatusCode, Json<OfaAturanOut>)> {
+    finance_write(&auth)?;
+    let nama = clean(&input.nama, 100);
+    let mut invalid = validate_aturan_items(&input.items);
+    if !(2..=100).contains(&nama.chars().count()) {
+        invalid.push("nama".to_string());
+    }
+    if !invalid.is_empty() {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid OFA aturan fields. Items need a recipient and jumlah > 0 (nominal) or persen 0-100; when any item uses persen, the persen values must sum to 100.",
+            invalid,
+        ));
+    }
+    let now = epoch_seconds() as i64;
+    let item = {
+        let conn = state.db.lock();
+        conn.execute(
+            "INSERT INTO ofa_rule_presets (nama, keterangan, dibuat_oleh, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![nama, clean(&input.keterangan, 500), auth.id, now],
+        )
+        .map_err(db_err)?;
+        let id = conn.last_insert_rowid();
+        insert_aturan_items(&conn, id, &input.items)?;
+        load_aturan(&conn, id).map_err(db_err)?
+    };
+    state.db.audit(Some(auth.id), "ofa.aturan_create", "ofa_rule_presets", item.id, &item.nama);
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn list_ofa_aturan(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(page): Query<Pagination>,
+) -> ApiResult<Json<Vec<OfaAturanOut>>> {
+    finance_read(&auth)?;
+    let ids: Vec<i64> = {
+        let conn = state.db.lock();
+        let mut stmt = conn
+            .prepare("SELECT id FROM ofa_rule_presets ORDER BY id DESC LIMIT ?1 OFFSET ?2")
+            .map_err(db_err)?;
+        stmt.query_map(params![page.limit(), page.offset()], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?
+    };
+    let conn = state.db.lock();
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(load_aturan(&conn, id).map_err(db_err)?);
+    }
+    Ok(Json(out))
+}
+
+async fn get_ofa_aturan(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<OfaAturanOut>> {
+    finance_read(&auth)?;
+    let conn = state.db.lock();
+    Ok(Json(load_aturan(&conn, id).map_err(db_err)?))
+}
+
+async fn patch_ofa_aturan(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<OfaAturanInput>,
+) -> ApiResult<Json<OfaAturanOut>> {
+    finance_write(&auth)?;
+    let mut invalid = Vec::new();
+    if !input.items.is_empty() {
+        invalid = validate_aturan_items(&input.items);
+    }
+    if !input.nama.trim().is_empty() && !(2..=100).contains(&input.nama.trim().chars().count()) {
+        invalid.push("nama".to_string());
+    }
+    if !invalid.is_empty() {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid OFA aturan fields. Persen items must sum to 100.",
+            invalid,
+        ));
+    }
+    let item = {
+        let conn = state.db.lock();
+        // 404 when the preset does not exist.
+        conn.query_row(
+            "SELECT id FROM ofa_rule_presets WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(db_err)?;
+        if !input.nama.trim().is_empty() {
+            conn.execute(
+                "UPDATE ofa_rule_presets SET nama = ?1 WHERE id = ?2",
+                params![clean(&input.nama, 100), id],
+            )
+            .map_err(db_err)?;
+        }
+        // Only overwrite keterangan when one is sent; an empty patch
+        // must not wipe the existing text.
+        if !input.keterangan.trim().is_empty() {
+            conn.execute(
+                "UPDATE ofa_rule_presets SET keterangan = ?1 WHERE id = ?2",
+                params![clean(&input.keterangan, 500), id],
+            )
+            .map_err(db_err)?;
+        }
+        if !input.items.is_empty() {
+            conn.execute(
+                "DELETE FROM ofa_preset_items WHERE preset_id = ?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+            insert_aturan_items(&conn, id, &input.items)?;
+        }
+        conn.execute(
+            "UPDATE ofa_rule_presets SET updated_at = ?1 WHERE id = ?2",
+            params![epoch_seconds() as i64, id],
+        )
+        .map_err(db_err)?;
+        load_aturan(&conn, id).map_err(db_err)?
+    };
+    state.db.audit(Some(auth.id), "ofa.aturan_patch", "ofa_rule_presets", id, &item.nama);
+    Ok(Json(item))
+}
+
+async fn delete_ofa_aturan(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    finance_write(&auth)?;
+    {
+        let conn = state.db.lock();
+        let changed = conn
+            .execute("DELETE FROM ofa_rule_presets WHERE id = ?1", params![id])
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err(err_response(StatusCode::NOT_FOUND, "Record not found.", vec![]));
+        }
+    }
+    state.db.audit(Some(auth.id), "ofa.aturan_delete", "ofa_rule_presets", id, "");
+    Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TerapkanAturanInput {
+    #[serde(default)]
+    pub tanggal: String,
+    #[serde(default)]
+    pub keterangan: String,
+}
+
+/// Apply a preset: create one draft (`rencana`) distribution per preset
+/// item, for the given date. Persen items keep `jumlah = null` until
+/// they are marked `dibagikan`, exactly like hand-created distributions.
+async fn terapkan_ofa_aturan(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<TerapkanAturanInput>,
+) -> ApiResult<(StatusCode, Json<Vec<OfaBagiOut>>)> {
+    finance_write(&auth)?;
+    if !valid_date(&input.tanggal) {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid tanggal. Use YYYY-MM-DD.",
+            vec!["tanggal".to_string()],
+        ));
+    }
+    let now = epoch_seconds() as i64;
+    let created = {
+        let conn = state.db.lock();
+        let preset = load_aturan(&conn, id).map_err(db_err)?;
+        let mut out = Vec::new();
+        for item in &preset.items {
+            conn.execute(
+                "INSERT INTO ofa_pembagian (tanggal, penerima, proker_id, mode, persen, jumlah, status, keterangan, dibuat_oleh, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'rencana', ?7, ?8, ?9, ?9)",
+                params![input.tanggal.trim(), item.penerima, item.proker_id, item.mode, item.persen, item.jumlah, clean(&input.keterangan, 500), auth.id, now],
+            )
+            .map_err(db_err)?;
+            let bid = conn.last_insert_rowid();
+            let row = conn
+                .query_row(
+                    "SELECT id, tanggal, penerima, proker_id, mode, persen, jumlah, status, keterangan, dibuat_oleh, created_at, updated_at FROM ofa_pembagian WHERE id = ?1",
+                    params![bid],
+                    ofa_bagi_from_row,
+                )
+                .map_err(db_err)?;
+            out.push(row);
+        }
+        out
+    };
+    state.db.audit(
+        Some(auth.id),
+        "ofa.aturan_terapkan",
+        "ofa_rule_presets",
+        id,
+        &format!("{} distributions created", created.len()),
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+// ---------------------------------------------------------------------------
 // SPJ (Surat Pertanggungjawaban)
 // ---------------------------------------------------------------------------
 
@@ -1354,7 +1739,8 @@ async fn spj_csv(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> ApiResult<(StatusCode, [(axum::http::header::HeaderName, &'static str); 1], String)> {
+    Query(format): Query<SpjFormat>,
+) -> ApiResult<Response> {
     finance_read(&auth)?;
     let spj = {
         let conn = state.db.lock();
@@ -1365,6 +1751,20 @@ async fn spj_csv(
         )
         .map_err(db_err)?
     };
+    if format.format.trim().eq_ignore_ascii_case("pdf") {
+        let bytes = crate::spj_pdf::render_spj_pdf(&spj)
+            .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to render SPJ PDF: {e}"), vec![]))?;
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/pdf")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"spj-{}.pdf\"", spj.id),
+            )
+            .body(Body::from(bytes))
+            .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build PDF response.", vec![]))?;
+        return Ok(response);
+    }
     let r = &spj.ringkasan;
     let mut csv = String::new();
     csv.push_str(&format!(
@@ -1411,7 +1811,21 @@ async fn spj_csv(
             ));
         }
     }
-    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")], csv))
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"spj-{}.csv\"", spj.id),
+        )
+        .body(Body::from(csv))
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build CSV response.", vec![]))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SpjFormat {
+    #[serde(default)]
+    pub format: String,
 }
 
 async fn spj_setujui(
@@ -1879,5 +2293,110 @@ mod tests {
         let (st_c, csv) = read_json(app.clone().oneshot(authed("GET", &format!("/api/admin/spj/{spj_id}/unduh"), &admin, "")).await.unwrap()).await;
         assert_eq!(st_c, StatusCode::OK);
         let _ = csv;
+    }
+
+    #[tokio::test]
+    async fn spj_pdf_download_returns_real_pdf() {
+        let state = AppState::new(crate::data::build_catalog());
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+        let (admin, _, proker_id) = setup(&app).await;
+        let _ = read_json(
+            app.clone()
+                .oneshot(authed("POST", "/api/admin/kas", &admin, &format!(r#"{{"tanggal":"2026-12-01","jenis":"masuk","jumlah":1000000,"kategori":"donasi","proker_id":{proker_id}}}"#)))
+                .await.unwrap(),
+        )
+        .await;
+        let (_, spj) = read_json(
+            app.clone()
+                .oneshot(authed("POST", &format!("/api/admin/proker/{proker_id}/spj"), &admin, r#"{"periode":"2026-12"}"#))
+                .await.unwrap(),
+        )
+        .await;
+        let spj_id = spj["id"].as_i64().unwrap();
+        let res = app
+            .clone()
+            .oneshot(authed("GET", &format!("/api/admin/spj/{spj_id}/unduh?format=pdf"), &admin, ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get("content-type").unwrap().to_str().unwrap(),
+            "application/pdf"
+        );
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        assert!(bytes.len() > 1000, "PDF should be non-trivial, got {} bytes", bytes.len());
+        assert!(bytes.starts_with(b"%PDF-"), "response must start with the %PDF- magic");
+        assert!(bytes.ends_with(b"%%EOF") || bytes.windows(5).any(|w| w == b"%%EOF"), "PDF must end with %%EOF");
+        // The same data is still available as CSV (default format).
+        let (st_c, _) = read_json(
+            app.clone()
+                .oneshot(authed("GET", &format!("/api/admin/spj/{spj_id}/unduh"), &admin, ""))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ofa_aturan_validates_persen_sum_and_applies() {
+        let state = AppState::new(crate::data::build_catalog());
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+        let (admin, _, proker_id) = setup(&app).await;
+        // Persen items summing to 90 must be rejected.
+        let (st_bad, bad) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/ofa/aturan",
+                    &admin,
+                    r#"{"nama":"Bagi 90","items":[{"penerima":"A","mode":"persen","persen":60},{"penerima":"B","mode":"persen","persen":30}]}"#,
+                ))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        assert!(bad["fields"].as_array().unwrap().iter().any(|f| f == "items.persen_total"));
+        // Persen items summing to 100 are accepted.
+        let (st_ok, preset) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/ofa/aturan",
+                    &admin,
+                    &format!(r#"{{"nama":"Bagi 60-40","items":[{{"penerima":"Festival","proker_id":{proker_id},"mode":"persen","persen":60}},{{"penerima":"Kas Umum","mode":"persen","persen":40}}]}}"#),
+                ))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::CREATED);
+        assert_eq!(preset["items"].as_array().unwrap().len(), 2);
+        let pid = preset["id"].as_i64().unwrap();
+        // Applying creates draft distributions; persen amounts stay null
+        // until a distribution is marked dibagikan.
+        let (st_app, applied) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/admin/ofa/aturan/{pid}/terapkan"),
+                    &admin,
+                    r#"{"tanggal":"2026-12-05"}"#,
+                ))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::CREATED);
+        let applied = applied.as_array().unwrap();
+        assert_eq!(applied.len(), 2);
+        assert!(applied.iter().all(|d| d["status"] == "rencana"));
+        assert!(applied.iter().all(|d| d["jumlah"].is_null()));
+        // The preset is listed afterwards.
+        let (st_list, list) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/ofa/aturan", &admin, ""))
+                .await.unwrap(),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
     }
 }

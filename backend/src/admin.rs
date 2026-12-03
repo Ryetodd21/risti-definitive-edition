@@ -20,6 +20,7 @@ use crate::common::{
     ApiResult, Pagination, clean, db_err, epoch_seconds, err_response, hex_token, is_valid_email,
     valid_date, valid_month, valid_time,
 };
+use crate::data::InquiryRecord;
 use crate::routes::AppState;
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
@@ -35,6 +36,7 @@ pub fn admin_router() -> Router<AppState> {
         .route("/api/admin/auth/change-password", post(change_password))
         .route("/api/admin/users", get(list_users))
         .route("/api/admin/users/{id}", axum::routing::patch(patch_user))
+        .route("/api/admin/inquiries", get(list_inquiries))
         // Shared proker & kegiatan
         .route("/api/admin/proker", get(list_proker).post(create_proker))
         .route(
@@ -321,6 +323,38 @@ async fn list_users(
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
     };
     Ok(Json(users))
+}
+
+/// Admissions inquiries, persisted in SQLite since schema v2.
+/// Admin only — these contain personal contact details, so there is
+/// deliberately no public list endpoint.
+async fn list_inquiries(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(page): Query<Pagination>,
+) -> ApiResult<Json<Vec<InquiryRecord>>> {
+    require_roles(&auth, &[ROLE_ADMIN])?;
+    let conn = state.db.lock();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, email, level, program, message, created_at_epoch_s FROM inquiries ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![page.limit(), page.offset()], |row| {
+            Ok(InquiryRecord {
+                id: row.get::<_, i64>(0)? as u64,
+                name: row.get(1)?,
+                email: row.get(2)?,
+                level: row.get(3)?,
+                program: row.get(4)?,
+                message: row.get(5)?,
+                created_at_epoch_s: row.get::<_, i64>(6)? as u64,
+            })
+        })
+        .map_err(db_err)?;
+    let items = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+    Ok(Json(items))
 }
 
 #[derive(Debug, Deserialize, Default)]
