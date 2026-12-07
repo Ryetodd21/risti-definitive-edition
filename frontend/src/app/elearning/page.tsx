@@ -15,13 +15,8 @@ import {
   Settings,
   Unlock,
 } from "lucide-react";
-import type {
-  ElearningSession,
-  KelasItem,
-  LabType,
-  LearnerMateriSummary,
-  LearnerMePayload,
-} from "@/lib/elearning-types";
+import type { LearnerMePayload, LearnerMateriSummary } from "@/lib/elearning-types";
+import type { KelasItem, LabType } from "@/lib/elearning-types";
 import {
   enrollKelas,
   getLearnerMe,
@@ -29,7 +24,9 @@ import {
   listPublicKelas,
   loadElearningSession,
   loginElearning,
+  logoutElearning,
   saveElearningSession,
+  useElearningSession,
 } from "@/lib/elearning-api";
 
 function KelasIcon({ type }: { type: LabType }) {
@@ -40,18 +37,20 @@ function KelasIcon({ type }: { type: LabType }) {
 }
 
 export default function ElearningHomePage() {
-  const [session, setSession] = useState<ElearningSession | null>(() => loadElearningSession());
+  const session = useElearningSession();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [error, setError] = useState("");
 
   const [publicKelas, setPublicKelas] = useState<KelasItem[]>([]);
+  const [selectedKelasId, setSelectedKelasId] = useState<number | undefined>(undefined);
   const [me, setMe] = useState<LearnerMePayload | null>(null);
   const [materiList, setMateriList] = useState<LearnerMateriSummary[]>([]);
   const [confirmKelas, setConfirmKelas] = useState<KelasItem | null>(null);
   const [enrolling, setEnrolling] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const isAdmin = session?.user.role === "admin";
 
   useEffect(() => {
     let active = true;
@@ -68,11 +67,20 @@ export default function ElearningHomePage() {
   useEffect(() => {
     if (!session) return;
     let active = true;
-    getLearnerMe(session.token)
+    const adminMode = session.user.role === "admin";
+    const rawQuery = new URLSearchParams(window.location.search).get("kelas_id");
+    const parsedQuery = rawQuery ? Number(rawQuery) : NaN;
+    const targetKelasId = adminMode
+      ? (selectedKelasId ?? (Number.isInteger(parsedQuery) && parsedQuery > 0 ? parsedQuery : undefined))
+      : undefined;
+    getLearnerMe(session.token, targetKelasId)
       .then(async (payload) => {
         if (!active) return;
         setMe(payload);
-        if (payload.kelas) {
+        if (adminMode) {
+          const rows = await listLearnerMateri(session.token, targetKelasId);
+          if (active) setMateriList(rows);
+        } else if (payload.kelas) {
           const rows = await listLearnerMateri(session.token);
           if (active) setMateriList(rows);
         } else {
@@ -83,7 +91,6 @@ export default function ElearningHomePage() {
         if (!active) return;
         if (cause?.status === 401) {
           saveElearningSession(null);
-          setSession(null);
           setMe(null);
           setError("Sesi login Anda berakhir, silakan masuk kembali.");
         } else {
@@ -93,15 +100,14 @@ export default function ElearningHomePage() {
     return () => {
       active = false;
     };
-  }, [session, refreshTick]);
+  }, [session, refreshTick, selectedKelasId]);
 
   async function handleLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAuthBusy(true);
     setError("");
     try {
-      const next = await loginElearning(email, password);
-      setSession(next);
+      await loginElearning(email, password);
       setPassword("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Login gagal.");
@@ -111,8 +117,7 @@ export default function ElearningHomePage() {
   }
 
   function handleLogout() {
-    saveElearningSession(null);
-    setSession(null);
+    void logoutElearning(loadElearningSession()?.token);
     setMe(null);
     setMateriList([]);
   }
@@ -237,7 +242,7 @@ export default function ElearningHomePage() {
           </div>
         ) : !me ? (
           <div className="border-2 border-black bg-white p-8 text-sm font-semibold">Memuat profil belajar…</div>
-        ) : !me.kelas ? (
+        ) : !me.kelas && !isAdmin ? (
           <section className="space-y-6">
             <div className="border-2 border-black bg-[#FEF9C3] p-5">
               <h2 className="font-display text-2xl font-extrabold uppercase">
@@ -304,35 +309,166 @@ export default function ElearningHomePage() {
           </section>
         ) : (
           <section className="space-y-6">
+            {isAdmin && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-2 border-black bg-[#EFF6FF] p-4">
+                  <div>
+                    <p className="text-xs font-extrabold uppercase text-[var(--saic-cyan)]">
+                      Mode Admin · Semua E-Learning ({publicKelas.length} Kelas)
+                    </p>
+                    <p className="mt-1 text-xs text-[var(--saic-slate)]">
+                      Seluruh kelas dan seluruh materi lintas kelas ditampilkan otomatis. Klik salah satu kelas jika ingin memfilter.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedKelasId(undefined);
+                        window.history.replaceState(null, "", "/elearning");
+                      }}
+                      className={`border-2 border-black px-3 py-1.5 text-xs font-extrabold uppercase ${
+                        selectedKelasId === undefined
+                          ? "bg-[var(--saic-yellow)]"
+                          : "bg-white hover:bg-black hover:text-white"
+                      }`}
+                    >
+                      Semua Kelas
+                    </button>
+                    {publicKelas.map((k) => {
+                      const active = selectedKelasId === k.id;
+                      return (
+                        <button
+                          key={k.id}
+                          type="button"
+                          onClick={() => {
+                            const nextId = active ? undefined : k.id;
+                            setSelectedKelasId(nextId);
+                            window.history.replaceState(null, "", nextId ? `/elearning?kelas_id=${nextId}` : "/elearning");
+                          }}
+                          className={`inline-flex items-center gap-1.5 border-2 border-black px-3 py-1.5 text-xs font-extrabold uppercase ${
+                            active
+                              ? "bg-[var(--saic-yellow)]"
+                              : "bg-white hover:bg-black hover:text-white"
+                          }`}
+                        >
+                          <span>{k.nama}</span>
+                          <span className="border border-black bg-white px-1 py-0.5 text-[10px] text-black">
+                            {k.materi_count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {publicKelas.length > 0 && (
+                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                    {publicKelas.map((k) => {
+                      const active = selectedKelasId === k.id;
+                      return (
+                        <article
+                          key={k.id}
+                          className={`flex flex-col justify-between border-2 border-black p-5 ${
+                            active ? "bg-[#FEF9C3]" : "bg-white"
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between">
+                              <span className="inline-flex h-10 w-10 items-center justify-center border-2 border-black bg-[var(--saic-yellow)]">
+                                <KelasIcon type={k.lab_type} />
+                              </span>
+                              <span className="border border-black bg-white px-2 py-0.5 text-[11px] font-bold uppercase">
+                                {k.materi_count} Materi
+                              </span>
+                            </div>
+                            <h3 className="mt-3 font-display text-xl font-extrabold uppercase">{k.nama}</h3>
+                            <p className="mt-1 text-xs leading-relaxed text-[var(--saic-slate)]">{k.deskripsi}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextId = active ? undefined : k.id;
+                              setSelectedKelasId(nextId);
+                              window.history.replaceState(null, "", nextId ? `/elearning?kelas_id=${nextId}` : "/elearning");
+                            }}
+                            className={`mt-4 w-full border-2 border-black px-3 py-2 text-xs font-extrabold uppercase transition ${
+                              active
+                                ? "bg-black text-white"
+                                : "bg-[var(--saic-cyan)] text-white hover:bg-black"
+                            }`}
+                          >
+                            {active ? "Tampilkan Semua" : "Filter Kelas Ini"}
+                          </button>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Enrolled Class Summary */}
-            <div className="grid gap-4 border-2 border-black bg-white p-6 md:grid-cols-[1fr_auto] md:items-center">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
+            {(!isAdmin || selectedKelasId !== undefined) && me.kelas ? (
+              <div className="grid gap-4 border-2 border-black bg-white p-6 md:grid-cols-[1fr_auto] md:items-center">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="border border-black bg-[var(--saic-yellow)] px-2.5 py-0.5 text-[11px] font-extrabold uppercase">
+                      {isAdmin ? "Mode Admin · Filter 1 Kelas" : "Kelas Terkunci · 1 Kelas Aktif"}
+                    </span>
+                    {!isAdmin && (
+                      <span className="text-xs text-[var(--saic-slate)]">
+                        Terdaftar: {me.enrolled_at ? new Date(me.enrolled_at * 1000).toLocaleDateString("id-ID") : "-"}
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="mt-2 font-display text-3xl font-extrabold uppercase">{me.kelas.nama}</h2>
+                  <p className="mt-1 text-sm text-[var(--saic-slate)]">{me.kelas.deskripsi}</p>
+                </div>
+                <div className="grid grid-cols-3 gap-3 text-center">
+                  <div className="border border-black bg-[var(--saic-paper)] px-4 py-3">
+                    <div className="font-mono text-2xl font-extrabold">{me.total_materi}</div>
+                    <div className="text-[11px] font-bold uppercase text-[var(--saic-slate)]">Materi</div>
+                  </div>
+                  <div className="border border-black bg-[var(--saic-paper)] px-4 py-3">
+                    <div className="font-mono text-2xl font-extrabold">{me.unlocked_count}</div>
+                    <div className="text-[11px] font-bold uppercase text-[var(--saic-slate)]">Terbuka</div>
+                  </div>
+                  <div className="border border-black bg-[#DCFCE7] px-4 py-3">
+                    <div className="font-mono text-2xl font-extrabold text-[#166534]">{me.lulus_count}</div>
+                    <div className="text-[11px] font-bold uppercase text-[#166534]">Lulus</div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="grid gap-4 border-2 border-black bg-white p-6 md:grid-cols-[1fr_auto] md:items-center">
+                <div>
                   <span className="border border-black bg-[var(--saic-yellow)] px-2.5 py-0.5 text-[11px] font-extrabold uppercase">
-                    Kelas Terkunci · 1 Kelas Aktif
+                    Mode Admin · Semua Kelas Aktif
                   </span>
-                  <span className="text-xs text-[var(--saic-slate)]">
-                    Terdaftar: {me.enrolled_at ? new Date(me.enrolled_at * 1000).toLocaleDateString("id-ID") : "-"}
-                  </span>
+                  <h2 className="mt-2 font-display text-3xl font-extrabold uppercase">Semua Kelas E-Learning RisTI</h2>
+                  <p className="mt-1 text-sm text-[var(--saic-slate)]">
+                    Menampilkan seluruh materi dan tugas lintas kelas ({publicKelas.map((k) => k.nama).join(", ")}).
+                  </p>
                 </div>
-                <h2 className="mt-2 font-display text-3xl font-extrabold uppercase">{me.kelas.nama}</h2>
-                <p className="mt-1 text-sm text-[var(--saic-slate)]">{me.kelas.deskripsi}</p>
+                <div className="grid grid-cols-3 gap-3 text-center">
+                  <div className="border border-black bg-[var(--saic-paper)] px-4 py-3">
+                    <div className="font-mono text-2xl font-extrabold">{publicKelas.length}</div>
+                    <div className="text-[11px] font-bold uppercase text-[var(--saic-slate)]">Kelas</div>
+                  </div>
+                  <div className="border border-black bg-[var(--saic-paper)] px-4 py-3">
+                    <div className="font-mono text-2xl font-extrabold">{materiList.length}</div>
+                    <div className="text-[11px] font-bold uppercase text-[var(--saic-slate)]">Total Materi</div>
+                  </div>
+                  <div className="border border-black bg-[#DCFCE7] px-4 py-3">
+                    <div className="font-mono text-2xl font-extrabold text-[#166534]">
+                      {materiList.filter((m) => m.submission_status === "lulus").length}
+                    </div>
+                    <div className="text-[11px] font-bold uppercase text-[#166534]">Lulus</div>
+                  </div>
+                </div>
               </div>
-              <div className="grid grid-cols-3 gap-3 text-center">
-                <div className="border border-black bg-[var(--saic-paper)] px-4 py-3">
-                  <div className="font-mono text-2xl font-extrabold">{me.total_materi}</div>
-                  <div className="text-[11px] font-bold uppercase text-[var(--saic-slate)]">Materi</div>
-                </div>
-                <div className="border border-black bg-[var(--saic-paper)] px-4 py-3">
-                  <div className="font-mono text-2xl font-extrabold">{me.unlocked_count}</div>
-                  <div className="text-[11px] font-bold uppercase text-[var(--saic-slate)]">Terbuka</div>
-                </div>
-                <div className="border border-black bg-[#DCFCE7] px-4 py-3">
-                  <div className="font-mono text-2xl font-extrabold text-[#166534]">{me.lulus_count}</div>
-                  <div className="text-[11px] font-bold uppercase text-[#166534]">Lulus</div>
-                </div>
-              </div>
-            </div>
+            )}
 
             {me.sertifikat && (
               <div className="flex flex-wrap items-center justify-between gap-4 border-2 border-black bg-[#DCFCE7] p-4">
@@ -367,6 +503,11 @@ export default function ElearningHomePage() {
                     <article key={m.id} className="flex flex-wrap items-center justify-between gap-4 border-2 border-black bg-white p-5">
                       <div className="min-w-0 flex-1 space-y-2">
                         <div className="flex flex-wrap items-center gap-2 text-[11px] font-extrabold uppercase">
+                          {(m.kelas_nama || isAdmin) && (
+                            <span className="border border-black bg-[var(--saic-cyan)] px-2 py-0.5 text-white">
+                              {m.kelas_nama || publicKelas.find((k) => k.id === m.kelas_id)?.nama || `Kelas #${m.kelas_id}`}
+                            </span>
+                          )}
                           <span className="border border-black bg-black px-2 py-0.5 text-white">
                             Materi #{m.urutan}
                           </span>
@@ -379,6 +520,10 @@ export default function ElearningHomePage() {
                           {m.gate_status === "unlocked" ? (
                             <span className="inline-flex items-center gap-1 border border-black bg-[#DCFCE7] px-2 py-0.5 text-[#166534]">
                               <Unlock className="h-3 w-3" /> Terbuka ({m.proof_status})
+                            </span>
+                          ) : isAdmin ? (
+                            <span className="inline-flex items-center gap-1 border border-black bg-[#EFF6FF] px-2 py-0.5 text-[#1E3A8A]">
+                              <Unlock className="h-3 w-3" /> Terbuka (Akses Admin)
                             </span>
                           ) : m.gate_status === "rejected" ? (
                             <span className="border border-black bg-[#FEE2E2] px-2 py-0.5 text-[#991B1B]">

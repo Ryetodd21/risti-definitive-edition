@@ -5,33 +5,53 @@ import {
   ArrowLeft,
   ArrowRight,
   Camera,
+  Download,
   Film,
+  Focus,
   Grid3X3,
   Pause,
   Play,
   Plus,
   RotateCcw,
   Scissors,
+  Smartphone,
+  SwitchCamera,
   Trash2,
   Video,
+  Zap,
+  ZapOff,
+  ZoomIn,
 } from "lucide-react";
 import type { CameraSettings, CinemaClip, CinemaTemplateConfig } from "@/lib/elearning-types";
+import {
+  buildGetUserMediaConstraints,
+  buildTrackConstraintSet,
+  type CameraHardwareControlState,
+  type CameraResolutionPreset,
+  computeExposureEv,
+  defaultCameraSettings,
+  type ExtendedCameraCapabilities,
+  type ExtendedCameraSettings,
+  recalcVideoStarts,
+} from "@/lib/elearning-lab-helpers";
 
-const SHUTTER_MAP: Record<string, number> = {
-  "1/30": 1 / 30,
-  "1/50": 1 / 50,
-  "1/60": 1 / 60,
-  "1/100": 1 / 100,
-  "1/125": 1 / 125,
-  "1/250": 1 / 250,
-  "1/500": 1 / 500,
-};
+interface ImageCaptureApi {
+  takePhoto: (photoSettings?: Record<string, unknown>) => Promise<Blob>;
+}
 
-function computeExposureEv(cam: CameraSettings): number {
-  const shutterSec = SHUTTER_MAP[cam.shutter] || 1 / 60;
-  const ev = Math.log2((cam.aperture * cam.aperture) / shutterSec) - Math.log2(cam.iso / 100);
-  // Relative to a neutral baseline ~EV 9.5
-  return Number((9.5 - ev).toFixed(2));
+type ImageCaptureCtor = new (track: MediaStreamTrack) => ImageCaptureApi;
+
+interface VideoDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+interface CapturedShot {
+  id: string;
+  summary: string;
+  previewUrl?: string;
+  filename?: string;
+  source: "image-capture" | "canvas" | "mobile-native" | "simulator";
 }
 
 export default function CinemaStudioLab({
@@ -46,14 +66,7 @@ export default function CinemaStudioLab({
   const enabledModes = template.enabled_modes || ["virtual_camera", "timeline_editor"];
   const [mode, setMode] = useState<"virtual_camera" | "timeline_editor">(enabledModes[0] || "virtual_camera");
 
-  const defaultCam: CameraSettings = {
-    iso: template.camera_defaults?.iso ?? 400,
-    shutter: template.camera_defaults?.shutter ?? "1/60",
-    aperture: template.camera_defaults?.aperture ?? 2.8,
-    kelvin: template.camera_defaults?.kelvin ?? 5600,
-    focal_mm: template.camera_defaults?.focal_mm ?? 50,
-    grid: template.camera_defaults?.grid ?? "thirds",
-  };
+  const defaultCam: CameraSettings = defaultCameraSettings(template);
 
   const [camera, setCamera] = useState<CameraSettings>(() => {
     const saved = initialPayload?.camera as Partial<CameraSettings> | undefined;
@@ -72,9 +85,30 @@ export default function CinemaStudioLab({
   const [playhead, setPlayhead] = useState(0);
   const [webcamActive, setWebcamActive] = useState(false);
   const [webcamError, setWebcamError] = useState("");
-  const [shots, setShots] = useState<string[]>([]);
+  const [shots, setShots] = useState<CapturedShot[]>([]);
+  const [videoDevices, setVideoDevices] = useState<VideoDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [hwCaps, setHwCaps] = useState<ExtendedCameraCapabilities | null>(null);
+  const [hwSettings, setHwSettings] = useState<ExtendedCameraSettings | null>(null);
+  const [hwState, setHwState] = useState<CameraHardwareControlState>({
+    facingMode: "environment",
+    resolution: "fhd",
+    zoom: 1,
+    torch: false,
+    exposureMode: "continuous",
+    exposureCompensation: 0,
+    whiteBalanceMode: "continuous",
+    focusMode: "continuous",
+    focusDistance: 0,
+    mirrorFront: true,
+  });
+  const [hasImageCapture, setHasImageCapture] = useState(false);
+  const [capturingPhoto, setCapturingPhoto] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const shotUrlsRef = useRef<Set<string>>(new Set());
+  const mobileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
 
   const isoList = template.camera_options?.iso_values || [100, 200, 400, 800, 1600, 3200];
   const shutterList = template.camera_options?.shutter_values || ["1/30", "1/50", "1/60", "1/100", "1/125", "1/250", "1/500"];
@@ -88,24 +122,96 @@ export default function CinemaStudioLab({
     ...clips.map((c) => (Number(c.start) || 0) + (Number(c.duration) || 1)),
   );
 
+  async function refreshVideoDevices() {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (!mountedRef.current) return;
+      const cams = devices
+        .filter((d) => d.kind === "videoinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label?.trim() || `Kamera ${idx + 1}`,
+        }));
+      setVideoDevices(cams);
+    } catch {
+      // Ignore device enumeration errors if permission is not granted yet.
+    }
+  }
+
+  function stopCameraStream() {
+    const stream = streamRef.current;
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors.
+        }
+      }
+    }
+    streamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setWebcamActive(false);
+    setHwCaps(null);
+    setHwSettings(null);
+    setHasImageCapture(false);
+    setHwState((prev) => ({ ...prev, torch: false }));
+  }
+
+  async function applyHardwareConstraints(
+    nextCamera: CameraSettings,
+    nextHw: CameraHardwareControlState,
+    capsOverride?: ExtendedCameraCapabilities | null,
+  ) {
+    const track = streamRef.current?.getVideoTracks()[0];
+    const caps = capsOverride ?? hwCaps;
+    if (!track || !caps) return;
+    const constraintSet = buildTrackConstraintSet(caps, nextCamera, nextHw);
+    if (Object.keys(constraintSet).length === 0) return;
+
+    try {
+      await track.applyConstraints({
+        advanced: [constraintSet as MediaTrackConstraintSet],
+      });
+    } catch {
+      for (const [key, val] of Object.entries(constraintSet)) {
+        try {
+          await track.applyConstraints({
+            advanced: [{ [key]: val } as MediaTrackConstraintSet],
+          });
+        } catch {
+          // Skip single unsupported driver constraint cleanly.
+        }
+      }
+    }
+
+    if (mountedRef.current && typeof track.getSettings === "function") {
+      setHwSettings(track.getSettings() as ExtendedCameraSettings);
+    }
+  }
+
   function syncOut(nextCam: CameraSettings, nextClips: CinemaClip[]) {
     setCamera(nextCam);
     setClips(nextClips);
     onChange({ camera: nextCam, timeline_clips: nextClips });
+    if (webcamActive) {
+      void applyHardwareConstraints(nextCam, hwState);
+    }
   }
 
   function updateCam(patch: Partial<CameraSettings>) {
     syncOut({ ...camera, ...patch }, clips);
   }
 
-  function recalcVideoStarts(list: CinemaClip[]): CinemaClip[] {
-    let cursor = 0;
-    return list.map((c) => {
-      if (c.track !== "video") return c;
-      const updated = { ...c, start: cursor };
-      cursor += Math.max(1, c.duration);
-      return updated;
-    });
+  function updateHwState(patch: Partial<CameraHardwareControlState>) {
+    const nextHw: CameraHardwareControlState = { ...hwState, ...patch };
+    setHwState(nextHw);
+    if (webcamActive) {
+      void applyHardwareConstraints(camera, nextHw);
+    }
   }
 
   function moveVideoClip(clipId: string, dir: -1 | 1) {
@@ -169,27 +275,264 @@ export default function CinemaStudioLab({
   }, [playing, totalDuration]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const md = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
+    const onDeviceChange = () => {
+      void refreshVideoDevices();
+    };
+    if (md?.enumerateDevices) {
+      void md.enumerateDevices().then((devices) => {
+        if (!mountedRef.current) return;
+        const cams = devices
+          .filter((d) => d.kind === "videoinput")
+          .map((d, idx) => ({
+            deviceId: d.deviceId,
+            label: d.label?.trim() || `Kamera ${idx + 1}`,
+          }));
+        setVideoDevices(cams);
+      }).catch(() => {});
+    }
+    md?.addEventListener?.("devicechange", onDeviceChange);
+    const urls = shotUrlsRef.current;
     return () => {
+      mountedRef.current = false;
+      md?.removeEventListener?.("devicechange", onDeviceChange);
       streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+      urls.clear();
     };
   }, []);
 
-  async function toggleWebcam() {
-    if (webcamActive) {
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-      setWebcamActive(false);
+  useEffect(() => {
+    if (mode === "virtual_camera" && webcamActive && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+    }
+  }, [mode, webcamActive]);
+
+  async function startCameraStream(opts?: {
+    deviceId?: string;
+    facingMode?: "environment" | "user";
+    resolution?: CameraResolutionPreset;
+  }) {
+    const targetFacing = opts?.facingMode ?? hwState.facingMode;
+    const targetRes = opts?.resolution ?? hwState.resolution;
+    const targetDevId = opts?.deviceId !== undefined ? opts.deviceId : selectedDeviceId;
+
+    setWebcamError("");
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      const originHint =
+        typeof window !== "undefined" && !window.isSecureContext
+          ? "WebRTC kamera live membutuhkan HTTPS atau localhost; gunakan tombol 'Kamera Bawaan HP' di sebelah."
+          : "Browser ini tidak mendukung MediaDevices.getUserMedia; gunakan tombol 'Kamera Bawaan HP'.";
+      setWebcamError(originHint);
       return;
     }
-    setWebcamError("");
+
+    stopCameraStream();
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      const constraints = buildGetUserMediaConstraints({
+        deviceId: targetDevId,
+        facingMode: targetFacing,
+        resolution: targetRes,
+      });
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      const caps = (
+        track && typeof track.getCapabilities === "function" ? track.getCapabilities() : {}
+      ) as ExtendedCameraCapabilities;
+      const settings = (
+        track && typeof track.getSettings === "function" ? track.getSettings() : {}
+      ) as ExtendedCameraSettings;
+
+      const detectedFacing: "environment" | "user" =
+        settings.facingMode === "user" || settings.facingMode === "environment"
+          ? settings.facingMode
+          : targetFacing;
+
+      const nextHw: CameraHardwareControlState = {
+        ...hwState,
+        facingMode: detectedFacing,
+        resolution: targetRes,
+        zoom: typeof settings.zoom === "number" ? settings.zoom : (caps.zoom?.min ?? 1),
+        torch: false,
+        exposureCompensation:
+          typeof settings.exposureCompensation === "number" ? settings.exposureCompensation : 0,
+        exposureTime:
+          typeof settings.exposureTime === "number" ? settings.exposureTime : caps.exposureTime?.min,
+        focusDistance:
+          typeof settings.focusDistance === "number"
+            ? settings.focusDistance
+            : (caps.focusDistance?.min ?? 0),
+      };
+
+      const ImageCaptureGlobal = (globalThis as { ImageCapture?: ImageCaptureCtor }).ImageCapture;
+      setHasImageCapture(Boolean(track && ImageCaptureGlobal));
+      setHwCaps(caps);
+      setHwSettings(settings);
+      setHwState(nextHw);
+      if (settings.deviceId) {
+        setSelectedDeviceId(settings.deviceId);
+      }
+      if (track) {
+        track.addEventListener("ended", () => {
+          if (mountedRef.current) {
+            stopCameraStream();
+            setWebcamError("Stream kamera dihentikan oleh sistem/perangkat.");
+          }
+        });
+      }
       setWebcamActive(true);
-      if (videoRef.current) videoRef.current.srcObject = stream;
-    } catch {
-      setWebcamError("Webcam tidak tersedia/ditolak; menggunakan scene simulator bawaan.");
+      await refreshVideoDevices();
+      void applyHardwareConstraints(camera, nextHw, caps);
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      const errName = cause instanceof Error ? cause.name : "";
+      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+        setWebcamError("Izin kamera ditolak. Izinkan akses kamera di browser HP/desktop atau gunakan Kamera Bawaan HP.");
+      } else if (errName === "OverconstrainedError" || errName === "NotFoundError") {
+        setWebcamError("Lensa/resolusi kamera tidak tersedia di perangkat ini. Coba ganti kamera atau resolusi 720p.");
+      } else {
+        setWebcamError("Kamera gagal dibuka; memakai simulator bawaan atau tombol Kamera Bawaan HP.");
+      }
     }
+  }
+
+  async function toggleWebcam() {
+    if (webcamActive) {
+      stopCameraStream();
+      return;
+    }
+    await startCameraStream();
+  }
+
+  async function switchFacingCamera() {
+    const nextFacing: "environment" | "user" =
+      hwState.facingMode === "environment" ? "user" : "environment";
+    setSelectedDeviceId("");
+    setHwState((prev) => ({ ...prev, facingMode: nextFacing }));
+    if (webcamActive) {
+      await startCameraStream({ deviceId: "", facingMode: nextFacing });
+    }
+  }
+
+  async function triggerSingleShotFocus() {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || !hwCaps?.focusMode?.includes("single-shot")) return;
+    try {
+      await track.applyConstraints({
+        advanced: [{ focusMode: "single-shot" } as unknown as MediaTrackConstraintSet],
+      });
+      if (mountedRef.current && typeof track.getSettings === "function") {
+        setHwSettings(track.getSettings() as ExtendedCameraSettings);
+      }
+    } catch {
+      // Ignore if driver rejects single-shot refocus.
+    }
+  }
+
+  function pushShot(shot: CapturedShot) {
+    if (shot.previewUrl) {
+      shotUrlsRef.current.add(shot.previewUrl);
+    }
+    setShots((prev) => {
+      const next = [shot, ...prev];
+      const kept = next.slice(0, 6);
+      const removed = next.slice(6);
+      for (const old of removed) {
+        if (old.previewUrl) {
+          URL.revokeObjectURL(old.previewUrl);
+          shotUrlsRef.current.delete(old.previewUrl);
+        }
+      }
+      return kept;
+    });
+  }
+
+  async function handleCaptureShot() {
+    const shotNo = shots.length + 1;
+    const baseSummary = `ISO ${camera.iso} · ${camera.shutter} · f/${camera.aperture} · ${camera.kelvin}K · ${camera.focal_mm}mm`;
+    const track = streamRef.current?.getVideoTracks()[0];
+
+    if (webcamActive && track) {
+      setCapturingPhoto(true);
+      try {
+        const ImageCaptureGlobal = (globalThis as { ImageCapture?: ImageCaptureCtor }).ImageCapture;
+        if (ImageCaptureGlobal) {
+          const ic = new ImageCaptureGlobal(track);
+          const blob = await ic.takePhoto();
+          const url = URL.createObjectURL(blob);
+          const ext = blob.type.includes("png") ? "png" : "jpg";
+          pushShot({
+            id: `shot-${Date.now()}`,
+            summary: `Shot #${shotNo} (ImageCapture Sensor · ${hwState.facingMode === "user" ? "Depan" : "Belakang"}): ${baseSummary}`,
+            previewUrl: url,
+            filename: `risti-cinema-${shotNo}.${ext}`,
+            source: "image-capture",
+          });
+          return;
+        }
+      } catch {
+        // Fallback to video frame canvas capture below when ImageCapture.takePhoto throws.
+      } finally {
+        if (mountedRef.current) setCapturingPhoto(false);
+      }
+
+      if (videoRef.current && videoRef.current.videoWidth > 0) {
+        const video = videoRef.current;
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          if (hwState.facingMode === "user" && hwState.mirrorFront) {
+            ctx.translate(canvas.width, 0);
+            ctx.scale(-1, 1);
+          }
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const blob = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob((b) => resolve(b), "image/jpeg", 0.92),
+          );
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            pushShot({
+              id: `shot-${Date.now()}`,
+              summary: `Shot #${shotNo} (Frame ${canvas.width}x${canvas.height}): ${baseSummary}`,
+              previewUrl: url,
+              filename: `risti-cinema-${shotNo}.jpg`,
+              source: "canvas",
+            });
+            return;
+          }
+        }
+      }
+    }
+
+    pushShot({
+      id: `shot-${Date.now()}`,
+      summary: `Shot #${shotNo} (Simulator): ${baseSummary}`,
+      source: "simulator",
+    });
+  }
+
+  function handleMobileNativeCapture(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const shotNo = shots.length + 1;
+    pushShot({
+      id: `shot-${Date.now()}`,
+      summary: `Shot #${shotNo} (Kamera Bawaan HP · ${file.name}): ISO ${camera.iso} · ${camera.shutter} · f/${camera.aperture} · ${camera.kelvin}K`,
+      previewUrl: url,
+      filename: file.name || `risti-hp-${shotNo}.jpg`,
+      source: "mobile-native",
+    });
+    event.target.value = "";
   }
 
   const ev = computeExposureEv(camera);
@@ -260,7 +603,7 @@ export default function CinemaStudioLab({
                   muted
                   style={{
                     filter: `brightness(${brightness}) sepia(${Math.max(0, warmth / 80)})`,
-                    transform: `scale(${Math.max(1, zoomScale * 0.85)})`,
+                    transform: `${hwState.facingMode === "user" && hwState.mirrorFront ? "scaleX(-1) " : ""}scale(${Math.max(1, zoomScale * 0.85)})`,
                   }}
                   className="h-full w-full object-cover transition-all duration-200"
                 />
@@ -298,6 +641,13 @@ export default function CinemaStudioLab({
                   ))}
                 </div>
               )}
+              {camera.grid === "golden" && (
+                <div className="pointer-events-none absolute inset-0 grid grid-cols-[38.2fr_23.6fr_38.2fr] grid-rows-[38.2fr_23.6fr_38.2fr]">
+                  {Array.from({ length: 9 }).map((_, idx) => (
+                    <div key={idx} className="border border-amber-300/30" />
+                  ))}
+                </div>
+              )}
               {camera.grid === "cross" && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                   <div className="h-8 w-8 border border-cyan-400/70" />
@@ -321,35 +671,310 @@ export default function CinemaStudioLab({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={toggleWebcam}
-                  className="inline-flex items-center gap-1.5 rounded border border-[#2C3344] bg-[#1C212E] px-3 py-1.5 text-xs font-semibold hover:bg-[#272E40]"
-                >
-                  <Video className="h-3.5 w-3.5 text-[#00D1FF]" />
-                  {webcamActive ? "Matikan Webcam" : "Gunakan Webcam Live"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setShots((prev) => [
-                      `Shot #${prev.length + 1}: ISO ${camera.iso} · ${camera.shutter} · f/${camera.aperture} · ${camera.kelvin}K · ${camera.focal_mm}mm`,
-                      ...prev.slice(0, 4),
-                    ])
-                  }
-                  className="inline-flex items-center gap-1.5 rounded bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-500"
-                >
-                  <Camera className="h-3.5 w-3.5" /> Capture Shot
-                </button>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleWebcam}
+                    className={`inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-semibold ${
+                      webcamActive
+                        ? "border-emerald-500/60 bg-emerald-950/50 text-emerald-200 hover:bg-emerald-900/60"
+                        : "border-[#2C3344] bg-[#1C212E] hover:bg-[#272E40]"
+                    }`}
+                  >
+                    <Video className="h-3.5 w-3.5 text-[#00D1FF]" />
+                    {webcamActive ? "Matikan Kamera" : "Kamera HP / Webcam Live"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={switchFacingCamera}
+                    title="Ganti Kamera Belakang / Depan"
+                    className="inline-flex items-center gap-1.5 rounded border border-[#2C3344] bg-[#1C212E] px-2.5 py-1.5 text-xs font-semibold hover:bg-[#272E40]"
+                  >
+                    <SwitchCamera className="h-3.5 w-3.5 text-[#00D1FF]" />
+                    {hwState.facingMode === "environment" ? "Kamera Belakang" : "Kamera Depan"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={capturingPhoto}
+                    onClick={handleCaptureShot}
+                    className="inline-flex items-center gap-1.5 rounded bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-50"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    {capturingPhoto ? "Mengambil Foto…" : "Capture Shot"}
+                  </button>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#2C3344] bg-[#1C212E] px-2.5 py-1.5 text-xs font-semibold hover:bg-[#272E40]">
+                    <Smartphone className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Kamera Bawaan HP</span>
+                    <input
+                      ref={mobileInputRef}
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleMobileNativeCapture}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
               </div>
-              {webcamError && <span className="text-xs text-amber-300">{webcamError}</span>}
+
+              {/* Camera Device Selector + Resolution Preset */}
+              <div className="flex flex-wrap items-center gap-2 rounded border border-[#252A38] bg-[#151821] px-3 py-2 text-[11px]">
+                <label className="flex items-center gap-1.5 font-semibold text-slate-300">
+                  Lensa:
+                  <select
+                    aria-label="Pilih Lensa Kamera"
+                    value={selectedDeviceId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedDeviceId(nextId);
+                      if (webcamActive) {
+                        void startCameraStream({ deviceId: nextId });
+                      }
+                    }}
+                    className="max-w-[200px] rounded border border-[#2C3344] bg-[#0D0F14] px-2 py-1 text-slate-100"
+                  >
+                    <option value="">Otomatis ({hwState.facingMode === "environment" ? "Belakang" : "Depan"})</option>
+                    {videoDevices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 font-semibold text-slate-300">
+                  Resolusi:
+                  <select
+                    aria-label="Pilih Resolusi Kamera"
+                    value={hwState.resolution}
+                    onChange={(e) => {
+                      const nextRes = e.target.value as CameraResolutionPreset;
+                      setHwState((prev) => ({ ...prev, resolution: nextRes }));
+                      if (webcamActive) {
+                        void startCameraStream({ resolution: nextRes });
+                      }
+                    }}
+                    className="rounded border border-[#2C3344] bg-[#0D0F14] px-2 py-1 font-mono text-slate-100"
+                  >
+                    <option value="hd">720p HD</option>
+                    <option value="fhd">1080p FHD</option>
+                    <option value="uhd">4K UHD</option>
+                  </select>
+                </label>
+                {hwState.facingMode === "user" && (
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={hwState.mirrorFront}
+                      onChange={(e) => setHwState((prev) => ({ ...prev, mirrorFront: e.target.checked }))}
+                    />
+                    Mirror Depan
+                  </label>
+                )}
+              </div>
+
+              {webcamActive && hwSettings && (
+                <div className="space-y-2.5 rounded border border-cyan-500/40 bg-[#121722] p-3 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#252A38] pb-2 font-mono text-[10px] text-cyan-200">
+                    <span>
+                      SENSOR AKTIF: {hwSettings.width ?? "?"}×{hwSettings.height ?? "?"} @{" "}
+                      {hwSettings.frameRate ? `${Math.round(hwSettings.frameRate)}fps` : "auto"}
+                    </span>
+                    <span>
+                      {hasImageCapture ? "ImageCapture API Aktif" : "Canvas Fallback Mode"}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hwCaps?.torch === true && (
+                      <button
+                        type="button"
+                        onClick={() => updateHwState({ torch: !hwState.torch })}
+                        className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 font-bold ${
+                          hwState.torch
+                            ? "border-amber-400 bg-amber-400 text-black"
+                            : "border-[#2C3344] bg-[#1C212E] text-slate-200"
+                        }`}
+                      >
+                        {hwState.torch ? <Zap className="h-3.5 w-3.5" /> : <ZapOff className="h-3.5 w-3.5" />}
+                        {hwState.torch ? "Flash ON" : "Flash OFF"}
+                      </button>
+                    )}
+
+                    {hwCaps?.exposureMode && hwCaps.exposureMode.includes("manual") && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateHwState({
+                            exposureMode: hwState.exposureMode === "manual" ? "continuous" : "manual",
+                          })
+                        }
+                        className={`rounded border px-2.5 py-1 font-bold ${
+                          hwState.exposureMode === "manual"
+                            ? "border-[#00D1FF] bg-[#00D1FF] text-black"
+                            : "border-[#2C3344] bg-[#1C212E] text-slate-200"
+                        }`}
+                      >
+                        Exposure: {hwState.exposureMode === "manual" ? "MANUAL (ISO)" : "AUTO"}
+                      </button>
+                    )}
+
+                    {hwCaps?.whiteBalanceMode && hwCaps.whiteBalanceMode.includes("manual") && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateHwState({
+                            whiteBalanceMode:
+                              hwState.whiteBalanceMode === "manual" ? "continuous" : "manual",
+                          })
+                        }
+                        className={`rounded border px-2.5 py-1 font-bold ${
+                          hwState.whiteBalanceMode === "manual"
+                            ? "border-[#00D1FF] bg-[#00D1FF] text-black"
+                            : "border-[#2C3344] bg-[#1C212E] text-slate-200"
+                        }`}
+                      >
+                        WB Sensor: {hwState.whiteBalanceMode === "manual" ? "MANUAL (K)" : "AUTO"}
+                      </button>
+                    )}
+
+                    {hwCaps?.focusMode && hwCaps.focusMode.includes("manual") && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateHwState({
+                            focusMode: hwState.focusMode === "manual" ? "continuous" : "manual",
+                          })
+                        }
+                        className={`rounded border px-2.5 py-1 font-bold ${
+                          hwState.focusMode === "manual"
+                            ? "border-[#00D1FF] bg-[#00D1FF] text-black"
+                            : "border-[#2C3344] bg-[#1C212E] text-slate-200"
+                        }`}
+                      >
+                        Fokus: {hwState.focusMode === "manual" ? "MF" : "AF"}
+                      </button>
+                    )}
+
+                    {hwCaps?.focusMode && hwCaps.focusMode.includes("single-shot") && (
+                      <button
+                        type="button"
+                        onClick={triggerSingleShotFocus}
+                        className="inline-flex items-center gap-1 rounded border border-[#2C3344] bg-[#1C212E] px-2.5 py-1 font-bold text-slate-200 hover:bg-[#272E40]"
+                      >
+                        <Focus className="h-3.5 w-3.5 text-[#00D1FF]" /> Kunci Fokus
+                      </button>
+                    )}
+                  </div>
+
+                  {hwCaps?.zoom && (
+                    <label className="grid gap-1 text-slate-200">
+                      <span className="inline-flex items-center gap-1 font-bold">
+                        <ZoomIn className="h-3.5 w-3.5 text-[#00D1FF]" />
+                        Hardware Zoom: {hwState.zoom.toFixed(1)}× ({hwCaps.zoom.min ?? 1}×–{hwCaps.zoom.max ?? 1}×)
+                      </span>
+                      <input
+                        type="range"
+                        min={hwCaps.zoom.min ?? 1}
+                        max={hwCaps.zoom.max ?? 1}
+                        step={hwCaps.zoom.step && hwCaps.zoom.step > 0 ? hwCaps.zoom.step : 0.1}
+                        value={hwState.zoom}
+                        onChange={(e) => updateHwState({ zoom: Number(e.target.value) })}
+                        className="w-full accent-[#00D1FF]"
+                      />
+                    </label>
+                  )}
+
+                  {hwCaps?.exposureCompensation && hwState.exposureMode !== "manual" && (
+                    <label className="grid gap-1 text-slate-200">
+                      <span className="font-bold">
+                        Hardware EV Compensation: {hwState.exposureCompensation >= 0 ? `+${hwState.exposureCompensation}` : hwState.exposureCompensation}
+                      </span>
+                      <input
+                        type="range"
+                        min={hwCaps.exposureCompensation.min ?? -2}
+                        max={hwCaps.exposureCompensation.max ?? 2}
+                        step={hwCaps.exposureCompensation.step && hwCaps.exposureCompensation.step > 0 ? hwCaps.exposureCompensation.step : 0.25}
+                        value={hwState.exposureCompensation}
+                        onChange={(e) =>
+                          updateHwState({ exposureCompensation: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#00D1FF]"
+                      />
+                    </label>
+                  )}
+
+                  {hwCaps?.exposureTime && hwState.exposureMode === "manual" && (
+                    <label className="grid gap-1 text-slate-200">
+                      <span className="font-bold font-mono">
+                        Hardware ExposureTime: {hwState.exposureTime ?? hwCaps.exposureTime.min}
+                      </span>
+                      <input
+                        type="range"
+                        min={hwCaps.exposureTime.min ?? 1}
+                        max={hwCaps.exposureTime.max ?? 1000}
+                        step={hwCaps.exposureTime.step && hwCaps.exposureTime.step > 0 ? hwCaps.exposureTime.step : 1}
+                        value={hwState.exposureTime ?? hwCaps.exposureTime.min ?? 1}
+                        onChange={(e) => updateHwState({ exposureTime: Number(e.target.value) })}
+                        className="w-full accent-[#00D1FF]"
+                      />
+                    </label>
+                  )}
+
+                  {hwCaps?.focusDistance && hwState.focusMode === "manual" && (
+                    <label className="grid gap-1 text-slate-200">
+                      <span className="font-bold font-mono">
+                        Jarak Fokus Manual: {hwState.focusDistance.toFixed(2)} m
+                      </span>
+                      <input
+                        type="range"
+                        min={hwCaps.focusDistance.min ?? 0}
+                        max={hwCaps.focusDistance.max ?? 1}
+                        step={hwCaps.focusDistance.step && hwCaps.focusDistance.step > 0 ? hwCaps.focusDistance.step : 0.05}
+                        value={hwState.focusDistance}
+                        onChange={(e) => updateHwState({ focusDistance: Number(e.target.value) })}
+                        className="w-full accent-[#00D1FF]"
+                      />
+                    </label>
+                  )}
+
+                  {!hwCaps?.zoom && !hwCaps?.torch && !hwCaps?.iso && !hwCaps?.colorTemperature && (
+                    <p className="text-[10px] text-slate-400">
+                      Kamera terhubung dalam mode video standar (sensor ini tidak mengekspos kontrol zoom/torch/ISO hardware; simulasi parameter tetap aktif).
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {webcamError && <p className="text-xs text-amber-300">{webcamError}</p>}
             </div>
+
             {shots.length > 0 && (
-              <div className="rounded border border-[#252A38] bg-[#151821] p-2.5 font-mono text-[11px] text-slate-300">
-                {shots.map((s, idx) => (
-                  <div key={idx}>{s}</div>
+              <div className="space-y-2 rounded border border-[#252A38] bg-[#151821] p-2.5 font-mono text-[11px] text-slate-300">
+                {shots.map((s) => (
+                  <div key={s.id} className="flex items-center justify-between gap-2.5 border-b border-white/10 pb-2 last:border-b-0 last:pb-0">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {s.previewUrl && (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={s.previewUrl}
+                          alt={s.summary}
+                          className="h-11 w-16 shrink-0 rounded border border-white/20 object-cover"
+                        />
+                      )}
+                      <span className="truncate">{s.summary}</span>
+                    </div>
+                    {s.previewUrl && s.filename && (
+                      <a
+                        href={s.previewUrl}
+                        download={s.filename}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-cyan-500/40 bg-[#1C212E] px-2 py-1 text-[10px] font-bold text-cyan-200 hover:bg-cyan-500 hover:text-black"
+                      >
+                        <Download className="h-3 w-3" /> Unduh
+                      </a>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
@@ -437,7 +1062,7 @@ export default function CinemaStudioLab({
               <div>
                 <p className="mb-1.5 font-bold text-slate-300 uppercase">Framing Grid</p>
                 <div className="flex flex-wrap gap-1.5">
-                  {(["none", "thirds", "cross"] as const).map((g) => (
+                  {(["none", "thirds", "golden", "cross"] as const).map((g) => (
                     <button
                       key={g}
                       type="button"

@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import type {
   AdminEnrollmentItem,
   AdminMateriItem,
@@ -15,6 +16,10 @@ import type {
 } from "./elearning-types";
 
 const SESSION_KEY = "risti_elearning_session";
+const SESSION_EVENT = "risti-elearning-session";
+const SERVER_SESSION: ElearningSession | null = null;
+let cachedSessionRaw: string | null | undefined;
+let cachedSessionVal: ElearningSession | null = null;
 
 export class ElearningApiError extends Error {
   status: number;
@@ -32,22 +37,55 @@ export function loadElearningSession(): ElearningSession | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
+    if (raw === cachedSessionRaw) return cachedSessionVal;
+    cachedSessionRaw = raw;
+    if (!raw) {
+      cachedSessionVal = null;
+      return null;
+    }
     const parsed = JSON.parse(raw) as ElearningSession;
-    if (!parsed?.token || !parsed?.user) return null;
-    return parsed;
+    cachedSessionVal = parsed?.token && parsed?.user ? parsed : null;
+    return cachedSessionVal;
   } catch {
+    cachedSessionRaw = undefined;
+    cachedSessionVal = null;
     return null;
   }
 }
 
 export function saveElearningSession(session: ElearningSession | null): void {
   if (typeof window === "undefined") return;
-  if (!session) {
-    window.sessionStorage.removeItem(SESSION_KEY);
-  } else {
-    window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  try {
+    if (!session) {
+      window.sessionStorage.removeItem(SESSION_KEY);
+      cachedSessionRaw = null;
+      cachedSessionVal = null;
+    } else {
+      const raw = JSON.stringify(session);
+      window.sessionStorage.setItem(SESSION_KEY, raw);
+      cachedSessionRaw = raw;
+      cachedSessionVal = session;
+    }
+  } catch {
+    cachedSessionRaw = undefined;
+    cachedSessionVal = session;
   }
+  window.dispatchEvent(new Event(SESSION_EVENT));
+}
+
+function subscribeSession(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("storage", onStoreChange);
+  window.addEventListener(SESSION_EVENT, onStoreChange);
+  return () => {
+    window.removeEventListener("storage", onStoreChange);
+    window.removeEventListener(SESSION_EVENT, onStoreChange);
+  };
+}
+
+// Return null during SSR/hydration via getServerSnapshot, then read sessionStorage safely on client.
+export function useElearningSession(): ElearningSession | null {
+  return useSyncExternalStore(subscribeSession, loadElearningSession, () => SERVER_SESSION);
 }
 
 async function apiRequest<T>(
@@ -88,6 +126,19 @@ export async function loginElearning(email: string, password: string): Promise<E
   return session;
 }
 
+export async function logoutElearning(token?: string | null): Promise<void> {
+  saveElearningSession(null);
+  if (!token) return;
+  try {
+    await apiRequest<{ ok: boolean }>("/api/admin/auth/logout", {
+      method: "POST",
+      token,
+    });
+  } catch {
+    // Local session already cleared; ignore expired token or network errors on logout.
+  }
+}
+
 export async function listPublicKelas(): Promise<KelasItem[]> {
   return apiRequest<KelasItem[]>("/api/elearning/kelas");
 }
@@ -103,8 +154,9 @@ export async function verifyPublicSertifikat(kode: string): Promise<{
   return apiRequest(`/api/elearning/sertifikat/${encodeURIComponent(kode.trim())}`);
 }
 
-export async function getLearnerMe(token: string): Promise<LearnerMePayload> {
-  return apiRequest<LearnerMePayload>("/api/elearning/me", { token });
+export async function getLearnerMe(token: string, kelasId?: number): Promise<LearnerMePayload> {
+  const qs = kelasId ? `?kelas_id=${kelasId}` : "";
+  return apiRequest<LearnerMePayload>(`/api/elearning/me${qs}`, { token });
 }
 
 export async function enrollKelas(token: string, kelasId: number): Promise<{ ok: boolean; kelas: KelasItem }> {
@@ -116,8 +168,9 @@ export async function enrollKelas(token: string, kelasId: number): Promise<{ ok:
   });
 }
 
-export async function listLearnerMateri(token: string): Promise<LearnerMateriSummary[]> {
-  return apiRequest<LearnerMateriSummary[]>("/api/elearning/materi", { token });
+export async function listLearnerMateri(token: string, kelasId?: number): Promise<LearnerMateriSummary[]> {
+  const qs = kelasId ? `?kelas_id=${kelasId}` : "";
+  return apiRequest<LearnerMateriSummary[]>(`/api/elearning/materi${qs}`, { token });
 }
 
 export async function getLearnerMateri(token: string, id: number): Promise<LearnerMateriDetail> {
@@ -282,8 +335,21 @@ export async function adminDeleteMateri(token: string, id: number): Promise<void
   await apiRequest(`/api/admin/elearning/materi/${id}`, { method: "DELETE", token });
 }
 
-export async function adminListProofs(token: string, proofStatus = ""): Promise<AdminProofItem[]> {
-  const qs = proofStatus ? `?proof_status=${encodeURIComponent(proofStatus)}` : "";
+function listQuery(entries: Record<string, string | number | undefined>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(entries)) {
+    if (v !== undefined && v !== "") sp.set(k, String(v));
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export async function adminListProofs(
+  token: string,
+  opts?: string | { proofStatus?: string; limit?: number; offset?: number },
+): Promise<AdminProofItem[]> {
+  const o = typeof opts === "string" ? { proofStatus: opts } : opts || {};
+  const qs = listQuery({ proof_status: o.proofStatus, limit: o.limit, offset: o.offset });
   return apiRequest<AdminProofItem[]>(`/api/admin/elearning/proofs${qs}`, { token });
 }
 
@@ -301,8 +367,12 @@ export async function adminAuditProof(
   });
 }
 
-export async function adminListSubmissions(token: string, status = ""): Promise<AdminSubmissionItem[]> {
-  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+export async function adminListSubmissions(
+  token: string,
+  opts?: string | { status?: string; limit?: number; offset?: number },
+): Promise<AdminSubmissionItem[]> {
+  const o = typeof opts === "string" ? { status: opts } : opts || {};
+  const qs = listQuery({ status: o.status, limit: o.limit, offset: o.offset });
   return apiRequest<AdminSubmissionItem[]>(`/api/admin/elearning/submissions${qs}`, { token });
 }
 
@@ -319,16 +389,24 @@ export async function adminGradeSubmission(
   });
 }
 
-export async function adminListEnrollments(token: string): Promise<AdminEnrollmentItem[]> {
-  return apiRequest<AdminEnrollmentItem[]>("/api/admin/elearning/enrollments", { token });
+export async function adminListEnrollments(
+  token: string,
+  opts?: { kelasId?: number; limit?: number; offset?: number },
+): Promise<AdminEnrollmentItem[]> {
+  const qs = listQuery({ kelas_id: opts?.kelasId, limit: opts?.limit, offset: opts?.offset });
+  return apiRequest<AdminEnrollmentItem[]>(`/api/admin/elearning/enrollments${qs}`, { token });
 }
 
 export async function adminResetEnrollment(token: string, userId: number): Promise<void> {
   await apiRequest(`/api/admin/elearning/enrollments/${userId}`, { method: "DELETE", token });
 }
 
-export async function adminListSertifikat(token: string): Promise<SertifikatRecord[]> {
-  return apiRequest<SertifikatRecord[]>("/api/admin/elearning/sertifikat", { token });
+export async function adminListSertifikat(
+  token: string,
+  opts?: { kelasId?: number; limit?: number; offset?: number },
+): Promise<SertifikatRecord[]> {
+  const qs = listQuery({ kelas_id: opts?.kelasId, limit: opts?.limit, offset: opts?.offset });
+  return apiRequest<SertifikatRecord[]>(`/api/admin/elearning/sertifikat${qs}`, { token });
 }
 
 export async function adminUploadSertifikat(

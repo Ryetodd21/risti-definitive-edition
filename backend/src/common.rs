@@ -140,6 +140,25 @@ pub fn clean(s: &str, max: usize) -> String {
     }
 }
 
+/// Deserialize JSON `null` as `Some(None)` while omitted stays `None` for partial PATCH inputs.
+pub fn deserialize_nullable<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(de)?))
+}
+
+/// Strip directory prefixes and unsafe characters from user-supplied upload filenames.
+pub fn sanitize_upload_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    base.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct Pagination {
     #[serde(default)]

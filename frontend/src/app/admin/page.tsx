@@ -192,7 +192,18 @@ export default function AdminPage() {
       <header className="border-b-2 border-black bg-white px-5 py-5 sm:px-8">
         <div className="mx-auto flex max-w-[1500px] flex-wrap items-center justify-between gap-4">
           <div><p className="eyebrow-bar text-[var(--saic-cyan)]">RisTI · Functional test</p><h1 className="mt-2 font-display text-3xl font-extrabold uppercase">Admin console</h1></div>
-          <div className="flex items-center gap-4 text-sm"><span><b>{session.user.name}</b> · {session.user.role}</span><button onClick={logout} className="border-2 border-black px-4 py-2 font-bold uppercase">Keluar</button></div>
+          <div className="flex flex-wrap items-center gap-4 text-sm">
+            {session.user.role === "admin" && (
+              <Link
+                href="/elearning/studio"
+                className="border-2 border-black bg-[var(--saic-yellow)] px-4 py-2 font-bold uppercase hover:bg-black hover:text-white"
+              >
+                Studio E-Learning
+              </Link>
+            )}
+            <span><b>{session.user.name}</b> · {session.user.role}</span>
+            <button onClick={logout} className="border-2 border-black px-4 py-2 font-bold uppercase">Keluar</button>
+          </div>
         </div>
       </header>
       <div className="mx-auto grid max-w-[1500px] gap-6 px-5 py-6 lg:grid-cols-[240px_minmax(300px,1fr)_minmax(320px,1fr)] sm:px-8">

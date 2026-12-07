@@ -223,6 +223,7 @@ export interface LearnerMePayload {
 export interface LearnerMateriSummary {
   id: number;
   kelas_id: number;
+  kelas_nama?: string;
   urutan: number;
   judul: string;
   ringkasan: string;

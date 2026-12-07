@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{AuthUser, LearnerAuth, ROLE_ADMIN, require_roles};
-use crate::common::{ApiResult, Pagination, clean, db_err, epoch_seconds, err_response, hex_token};
+use crate::common::{
+    ApiResult, Pagination, clean, db_err, deserialize_nullable, epoch_seconds, err_response,
+    hex_token, sanitize_upload_name,
+};
 use crate::db::Db;
 use crate::routes::AppState;
 
@@ -272,15 +275,6 @@ fn parse_json_value(raw: &str, fallback: Value) -> Value {
     serde_json::from_str::<Value>(raw).unwrap_or(fallback)
 }
 
-fn sanitize_upload_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    base.chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 fn sanitize_form_schema(schema: &Value) -> Value {
     let Some(arr) = schema.as_array() else {
         return json!([]);
@@ -320,29 +314,46 @@ fn is_valid_https_url(url: &str) -> bool {
     t.starts_with("https://") && t.len() > 10 && !t.chars().any(char::is_whitespace)
 }
 
+fn resolve_template_config_values(
+    kelas_default: &str,
+    template_json: Option<&str>,
+    override_json: Option<&str>,
+) -> Value {
+    let mut base = template_json
+        .filter(|raw| !raw.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_else(|| parse_json_value(kelas_default, json!({})));
+    if let Some(raw) = override_json
+        && !raw.trim().is_empty()
+        && let Ok(ov) = serde_json::from_str::<Value>(raw)
+    {
+        match (&mut base, ov) {
+            (Value::Object(base_map), Value::Object(ov_map)) => {
+                for (k, v) in ov_map {
+                    base_map.insert(k, v);
+                }
+            }
+            (_, val) => return val,
+        }
+    }
+    base
+}
+
 fn resolve_materi_template_config(
     conn: &Connection,
     kelas_default: &str,
     template_id: Option<i64>,
     override_json: Option<&str>,
 ) -> Value {
-    if let Some(raw) = override_json
-        && !raw.trim().is_empty()
-        && let Ok(val) = serde_json::from_str::<Value>(raw)
-    {
-        return val;
-    }
-    if let Some(tid) = template_id
-        && let Ok(raw) = conn.query_row(
+    let template_raw = template_id.and_then(|tid| {
+        conn.query_row(
             "SELECT config_json FROM elearning_templates WHERE id = ?1",
             params![tid],
             |r| r.get::<_, String>(0),
         )
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-    {
-        return val;
-    }
-    parse_json_value(kelas_default, json!({}))
+        .ok()
+    });
+    resolve_template_config_values(kelas_default, template_raw.as_deref(), override_json)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -482,6 +493,38 @@ fn sertifikat_from_row(row: &Row) -> rusqlite::Result<SertifikatOut> {
     })
 }
 
+fn load_kelas_by_id(
+    conn: &Connection,
+    kelas_id: i64,
+    include_inactive: bool,
+) -> ApiResult<Option<(KelasOut, String)>> {
+    conn.query_row(
+        "SELECT k.id, k.slug, k.nama, k.deskripsi, k.lab_type, k.aktif, k.default_template_json,
+                (SELECT COUNT(*) FROM elearning_materi m WHERE m.kelas_id = k.id AND m.published = 1) AS materi_count
+         FROM elearning_kelas k
+         WHERE k.id = ?1 AND (?2 = 1 OR k.aktif = 1)",
+        params![kelas_id, if include_inactive { 1 } else { 0 }],
+        |r| {
+            let default_tpl: String = r.get(6)?;
+            Ok((
+                KelasOut {
+                    id: r.get(0)?,
+                    slug: r.get(1)?,
+                    nama: r.get(2)?,
+                    deskripsi: r.get(3)?,
+                    lab_type: r.get(4)?,
+                    aktif: r.get::<_, i64>(5)? == 1,
+                    materi_count: r.get(7)?,
+                    default_template: None,
+                },
+                default_tpl,
+            ))
+        },
+    )
+    .optional()
+    .map_err(db_err)
+}
+
 fn load_enrolled_kelas(conn: &Connection, user_id: i64) -> ApiResult<Option<(KelasOut, String, i64)>> {
     conn.query_row(
         "SELECT k.id, k.slug, k.nama, k.deskripsi, k.lab_type, k.aktif, k.default_template_json, e.enrolled_at,
@@ -513,16 +556,62 @@ fn load_enrolled_kelas(conn: &Connection, user_id: i64) -> ApiResult<Option<(Kel
     .map_err(db_err)
 }
 
-fn store_elearning_image_or_cert(
-    state: &AppState,
-    user_id: i64,
-    entity_type: &str,
-    entity_id: i64,
+fn resolve_target_kelas(
+    conn: &Connection,
+    auth: &LearnerAuth,
+    requested_kelas_id: Option<i64>,
+) -> ApiResult<Option<(KelasOut, String, i64)>> {
+    if auth.role == ROLE_ADMIN {
+        if let Some(kid) = requested_kelas_id {
+            return Ok(load_kelas_by_id(conn, kid, true)?.map(|(k, tpl)| (k, tpl, 0)));
+        }
+        if let Some(enrolled) = load_enrolled_kelas(conn, auth.id)? {
+            return Ok(Some(enrolled));
+        }
+        let first_id: Option<i64> = conn
+            .query_row("SELECT id FROM elearning_kelas ORDER BY id ASC LIMIT 1", [], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        if let Some(kid) = first_id {
+            return Ok(load_kelas_by_id(conn, kid, true)?.map(|(k, tpl)| (k, tpl, 0)));
+        }
+        return Ok(None);
+    }
+    load_enrolled_kelas(conn, auth.id)
+}
+
+fn resolve_materi_access(
+    conn: &Connection,
+    auth: &LearnerAuth,
+    materi_kelas_id: i64,
+) -> ApiResult<(KelasOut, String)> {
+    if auth.role == ROLE_ADMIN {
+        return load_kelas_by_id(conn, materi_kelas_id, true)?
+            .ok_or_else(|| err_response(StatusCode::NOT_FOUND, "Kelas materi tidak ditemukan.", vec![]));
+    }
+    let Some((kelas, default_tpl, _)) = load_enrolled_kelas(conn, auth.id)? else {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Anda harus memilih 1 kelas terlebih dahulu.",
+            vec![],
+        ));
+    };
+    if materi_kelas_id != kelas.id {
+        return Err(err_response(
+            StatusCode::FORBIDDEN,
+            "Materi ini bukan bagian dari kelas yang Anda ikuti.",
+            vec![],
+        ));
+    }
+    Ok((kelas, default_tpl))
+}
+
+fn write_elearning_upload(
+    upload_dir: &str,
     original_name: &str,
-    mime: &str,
     bytes: &[u8],
-) -> ApiResult<(i64, String)> {
-    std::fs::create_dir_all(&state.upload_dir).map_err(|_| {
+) -> ApiResult<(String, String)> {
+    std::fs::create_dir_all(upload_dir).map_err(|_| {
         err_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to create upload directory.",
@@ -531,7 +620,7 @@ fn store_elearning_image_or_cert(
     })?;
     let ext = original_name.rsplit('.').next().unwrap_or("bin").to_lowercase();
     let stored_name = format!("{}.{}", hex_token(16), ext);
-    let path = format!("{}/{}", state.upload_dir, stored_name);
+    let path = format!("{upload_dir}/{stored_name}");
     std::fs::write(&path, bytes).map_err(|_| {
         err_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -539,23 +628,58 @@ fn store_elearning_image_or_cert(
             vec![],
         )
     })?;
+    Ok((stored_name, path))
+}
+
+fn insert_elearning_file(
+    conn: &Connection,
+    user_id: i64,
+    entity: (&str, i64),
+    original_name: &str,
+    stored_name: &str,
+    mime: &str,
+    size_bytes: usize,
+) -> ApiResult<i64> {
     let now = epoch_seconds() as i64;
-    let fid_res: ApiResult<i64> = (|| {
-        let conn = state.db.lock();
-        conn.execute(
-            "INSERT INTO files (original_name, stored_name, size_bytes, mime, visibility, entity_type, entity_id, uploaded_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'elearning', ?5, ?6, ?7, ?8)",
-            params![original_name, stored_name, bytes.len() as i64, mime, entity_type, entity_id, user_id, now],
-        )
-        .map_err(db_err)?;
-        Ok(conn.last_insert_rowid())
-    })();
-    match fid_res {
-        Ok(fid) => Ok((fid, stored_name)),
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            Err(e)
+    conn.execute(
+        "INSERT INTO files (original_name, stored_name, size_bytes, mime, visibility, entity_type, entity_id, uploaded_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'elearning', ?5, ?6, ?7, ?8)",
+        params![
+            original_name,
+            stored_name,
+            size_bytes as i64,
+            mime,
+            entity.0,
+            entity.1,
+            user_id,
+            now
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn collect_and_delete_file_ids(tx: &Connection, ids: &[i64]) -> ApiResult<Vec<String>> {
+    let mut names = Vec::new();
+    for &fid in ids {
+        if let Some(stored) = tx
+            .query_row("SELECT stored_name FROM files WHERE id = ?1", params![fid], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(db_err)?
+        {
+            tx.execute("DELETE FROM files WHERE id = ?1", params![fid])
+                .map_err(db_err)?;
+            names.push(stored);
         }
+    }
+    Ok(names)
+}
+
+fn remove_uploaded_files(upload_dir: &str, stored_names: &[String]) {
+    for name in stored_names {
+        let _ = std::fs::remove_file(format!("{upload_dir}/{name}"));
     }
 }
 
@@ -761,7 +885,6 @@ fn evaluate_network_lab(template: &Value, payload: &Value, lab_checks: &mut Vec<
                 while let Some(cur) = q.pop_front() {
                     if cur == id_b {
                         reached = true;
-                        break;
                     }
                     if let Some(node_obj) = nodes.iter().find(|n| n.get("id").and_then(|v| v.as_str()) == Some(cur.as_str()))
                         && node_obj.get("type").and_then(|v| v.as_str()) == Some("router")
@@ -803,7 +926,23 @@ fn evaluate_network_lab(template: &Value, payload: &Value, lab_checks: &mut Vec<
 }
 
 fn evaluate_cinema_lab(template: &Value, payload: &Value, lab_checks: &mut Vec<Value>) {
-    if let Some(target) = template.get("camera_target").and_then(|v| v.as_object()) {
+    let modes: Vec<String> = template
+        .get("enabled_modes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let camera_enabled = modes.is_empty() || modes.iter().any(|m| m == "virtual_camera");
+    let timeline_enabled = modes.is_empty() || modes.iter().any(|m| m == "timeline_editor");
+
+    if camera_enabled
+        && let Some(target) = template.get("camera_target").and_then(|v| v.as_object())
+    {
         let cam = payload.get("camera").and_then(|v| v.as_object());
         let get_num = |k: &str| cam.and_then(|c| c.get(k)).and_then(|v| v.as_f64());
         let get_str = |k: &str| cam.and_then(|c| c.get(k)).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -892,7 +1031,9 @@ fn evaluate_cinema_lab(template: &Value, payload: &Value, lab_checks: &mut Vec<V
         }
     }
 
-    if let Some(t_target) = template.get("timeline_target").and_then(|v| v.as_object()) {
+    if timeline_enabled
+        && let Some(t_target) = template.get("timeline_target").and_then(|v| v.as_object())
+    {
         let mut clips = payload
             .get("timeline_clips")
             .and_then(|v| v.as_array())
@@ -917,21 +1058,27 @@ fn evaluate_cinema_lab(template: &Value, payload: &Value, lab_checks: &mut Vec<V
                 .filter(|c| c.get("track").and_then(|v| v.as_str()).unwrap_or("video") == "video")
                 .filter_map(|c| c.get("label").and_then(|v| v.as_str()))
                 .map(|s| s.trim().to_lowercase())
+                .filter(|lbl| expected_labels.contains(lbl))
                 .collect();
-            // Check that expected_labels appear in exact relative order
-            let mut idx = 0usize;
-            for lbl in &student_video_labels {
-                if idx < expected_labels.len() && lbl == &expected_labels[idx] {
-                    idx += 1;
-                }
-            }
-            let ok = idx == expected_labels.len();
+            // Require target clips in exact sequence without out-of-order duplicates.
+            let ok = student_video_labels == expected_labels;
             lab_checks.push(json!({
                 "key": "timeline:order",
                 "label": "CapCut Lite: Urutan Klip Video",
                 "manual": false,
                 "passed": ok,
                 "detail": if ok { "Urutan klip video sesuai susunan target.".to_string() } else { "Urutan klip video belum sesuai susunan target admin.".to_string() }
+            }));
+        }
+
+        if let Some(min_clips) = t_target.get("min_clips").and_then(|v| v.as_u64()) {
+            let ok = clips.len() as u64 >= min_clips;
+            lab_checks.push(json!({
+                "key": "timeline:min_clips",
+                "label": format!("CapCut Lite: Minimal {min_clips} Klip"),
+                "manual": false,
+                "passed": ok,
+                "detail": if ok { format!("Terdapat {} klip di timeline.", clips.len()) } else { format!("Minimal {min_clips} klip, baru ada {}.", clips.len()) }
             }));
         }
 
@@ -1122,17 +1269,29 @@ fn evaluate_submission(eval: &EvalInput<'_>) -> (Value, Option<i64>) {
 
             let expected = q.get("answer");
             if qtype == "number" {
-                let tol = q.get("tolerance").and_then(|v| v.as_f64()).unwrap_or(0.001);
                 let exp_num = expected.and_then(|v| {
-                    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    v.as_f64().or_else(|| {
+                        v.as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                    })
                 });
+                let Some(e) = exp_num else {
+                    form_checks.push(json!({
+                        "id": qid,
+                        "question": question,
+                        "type": qtype,
+                        "manual": true,
+                        "passed": false,
+                        "detail": "Tidak ada kunci otomatis; diperiksa admin."
+                    }));
+                    continue;
+                };
+                let tol = q.get("tolerance").and_then(|v| v.as_f64()).unwrap_or(0.001);
                 let got_num = student_val.and_then(|v| {
                     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
                 });
-                let passed = match (exp_num, got_num) {
-                    (Some(e), Some(g)) => (e - g).abs() <= tol,
-                    _ => false,
-                };
+                let passed = got_num.is_some_and(|g| (e - g).abs() <= tol);
                 form_checks.push(json!({
                     "id": qid,
                     "question": question,
@@ -1219,7 +1378,7 @@ fn evaluate_submission(eval: &EvalInput<'_>) -> (Value, Option<i64>) {
         "auto_passed_count": auto_passed,
         "auto_total_count": auto_total,
         "manual_items_count": manual_count,
-        "manual_review_required": manual_count > 0 || lab_type == "design"
+        "manual_review_required": manual_count > 0 || (lab_type == "design" && mode_aktivitas == "lab_and_form")
     });
     (report, auto_score)
 }
@@ -1301,9 +1460,10 @@ pub struct LearnerMeOut {
 async fn learner_me(
     auth: LearnerAuth,
     State(state): State<AppState>,
+    Query(filter): Query<KelasFilter>,
 ) -> ApiResult<Json<LearnerMeOut>> {
     let conn = state.db.lock();
-    let enrolled = load_enrolled_kelas(&conn, auth.id)?;
+    let enrolled = resolve_target_kelas(&conn, &auth, filter.kelas_id)?;
     let Some((kelas, _, enrolled_at)) = enrolled else {
         return Ok(Json(LearnerMeOut {
             user_id: auth.id,
@@ -1377,9 +1537,10 @@ async fn learner_enroll(
         ));
     };
     let now = epoch_seconds() as i64;
+    let is_admin = auth.role == ROLE_ADMIN;
     let kelas = {
         let conn = state.db.lock();
-        if let Some((existing, _, _)) = load_enrolled_kelas(&conn, auth.id)? {
+        if !is_admin && let Some((existing, _, _)) = load_enrolled_kelas(&conn, auth.id)? {
             return Err(err_response(
                 StatusCode::CONFLICT,
                 format!(
@@ -1393,8 +1554,8 @@ async fn learner_enroll(
             .query_row(
                 "SELECT id, slug, nama, deskripsi, lab_type, aktif,
                         (SELECT COUNT(*) FROM elearning_materi m WHERE m.kelas_id = elearning_kelas.id AND m.published = 1) AS materi_count
-                 FROM elearning_kelas WHERE id = ?1 AND aktif = 1",
-                params![kelas_id],
+                 FROM elearning_kelas WHERE id = ?1 AND (?2 = 1 OR aktif = 1)",
+                params![kelas_id, if is_admin { 1 } else { 0 }],
                 |r| {
                     Ok(KelasOut {
                         id: r.get(0)?,
@@ -1414,7 +1575,8 @@ async fn learner_enroll(
             return Err(err_response(StatusCode::NOT_FOUND, "Kelas tidak ditemukan atau nonaktif.", vec![]));
         };
         conn.execute(
-            "INSERT INTO elearning_enrollments (user_id, kelas_id, enrolled_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO elearning_enrollments (user_id, kelas_id, enrolled_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_id) DO UPDATE SET kelas_id = excluded.kelas_id, enrolled_at = excluded.enrolled_at",
             params![auth.id, kelas.id, now],
         )
         .map_err(db_err)?;
@@ -1431,6 +1593,7 @@ async fn learner_enroll(
 pub struct LearnerMateriSummary {
     pub id: i64,
     pub kelas_id: i64,
+    pub kelas_nama: String,
     pub urutan: i64,
     pub judul: String,
     pub ringkasan: String,
@@ -1451,18 +1614,24 @@ pub struct LearnerMateriSummary {
 async fn learner_list_materi(
     auth: LearnerAuth,
     State(state): State<AppState>,
+    Query(filter): Query<KelasFilter>,
 ) -> ApiResult<Json<Vec<LearnerMateriSummary>>> {
     let conn = state.db.lock();
-    let Some((kelas, _, _)) = load_enrolled_kelas(&conn, auth.id)? else {
-        return Err(err_response(
-            StatusCode::BAD_REQUEST,
-            "Anda harus memilih 1 kelas terlebih dahulu.",
-            vec![],
-        ));
+    let target_kelas_id: Option<i64> = if auth.role == ROLE_ADMIN {
+        filter.kelas_id
+    } else {
+        let Some((kelas, _, _)) = load_enrolled_kelas(&conn, auth.id)? else {
+            return Err(err_response(
+                StatusCode::BAD_REQUEST,
+                "Anda harus memilih 1 kelas terlebih dahulu.",
+                vec![],
+            ));
+        };
+        Some(kelas.id)
     };
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.kelas_id, m.urutan, m.judul, m.ringkasan, m.platform, m.video_url, m.mode_aktivitas, m.wajib,
+            "SELECT m.id, m.kelas_id, k.nama, m.urutan, m.judul, m.ringkasan, m.platform, m.video_url, m.mode_aktivitas, m.wajib,
                     COALESCE(p.gate_status, 'locked') AS gate_status,
                     COALESCE(p.proof_status, 'pending') AS proof_status,
                     COALESCE(p.audit_note, '') AS audit_note,
@@ -1472,32 +1641,34 @@ async fn learner_list_materi(
                     s.final_score,
                     COALESCE(s.feedback, '') AS feedback
              FROM elearning_materi m
+             JOIN elearning_kelas k ON k.id = m.kelas_id
              LEFT JOIN elearning_progress p ON p.materi_id = m.id AND p.user_id = ?1
              LEFT JOIN elearning_submissions s ON s.materi_id = m.id AND s.user_id = ?1
-             WHERE m.kelas_id = ?2 AND m.published = 1
-             ORDER BY m.urutan ASC, m.id ASC",
+             WHERE (?2 IS NULL OR m.kelas_id = ?2) AND m.published = 1
+             ORDER BY m.kelas_id ASC, m.urutan ASC, m.id ASC",
         )
         .map_err(db_err)?;
     let items = stmt
-        .query_map(params![auth.id, kelas.id], |r| {
+        .query_map(params![auth.id, target_kelas_id], |r| {
             Ok(LearnerMateriSummary {
                 id: r.get(0)?,
                 kelas_id: r.get(1)?,
-                urutan: r.get(2)?,
-                judul: r.get(3)?,
-                ringkasan: r.get(4)?,
-                platform: r.get(5)?,
-                video_url: r.get(6)?,
-                mode_aktivitas: r.get(7)?,
-                wajib: r.get::<_, i64>(8)? == 1,
-                gate_status: r.get(9)?,
-                proof_status: r.get(10)?,
-                audit_note: r.get(11)?,
-                absen_at: r.get(12)?,
-                submission_status: r.get(13)?,
-                auto_score: r.get(14)?,
-                final_score: r.get(15)?,
-                feedback: r.get(16)?,
+                kelas_nama: r.get(2)?,
+                urutan: r.get(3)?,
+                judul: r.get(4)?,
+                ringkasan: r.get(5)?,
+                platform: r.get(6)?,
+                video_url: r.get(7)?,
+                mode_aktivitas: r.get(8)?,
+                wajib: r.get::<_, i64>(9)? == 1,
+                gate_status: r.get(10)?,
+                proof_status: r.get(11)?,
+                audit_note: r.get(12)?,
+                absen_at: r.get(13)?,
+                submission_status: r.get(14)?,
+                auto_score: r.get(15)?,
+                final_score: r.get(16)?,
+                feedback: r.get(17)?,
             })
         })
         .map_err(db_err)?
@@ -1543,18 +1714,12 @@ async fn learner_get_materi(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<LearnerMateriDetail>> {
     let conn = state.db.lock();
-    let Some((kelas, default_tpl, _)) = load_enrolled_kelas(&conn, auth.id)? else {
-        return Err(err_response(
-            StatusCode::BAD_REQUEST,
-            "Anda harus memilih 1 kelas terlebih dahulu.",
-            vec![],
-        ));
-    };
+    let is_admin = auth.role == ROLE_ADMIN;
     let row = conn
         .query_row(
             "SELECT kelas_id, urutan, judul, ringkasan, platform, video_url, mode_aktivitas, template_id, template_override_json, form_schema_json, wajib
-             FROM elearning_materi WHERE id = ?1 AND published = 1",
-            params![id],
+             FROM elearning_materi WHERE id = ?1 AND (?2 = 1 OR published = 1)",
+            params![id, if is_admin { 1 } else { 0 }],
             |r| {
                 Ok(MateriDetailRow {
                     kelas_id: r.get(0)?,
@@ -1589,13 +1754,7 @@ async fn learner_get_materi(
     else {
         return Err(err_response(StatusCode::NOT_FOUND, "Materi tidak ditemukan.", vec![]));
     };
-    if m_kelas_id != kelas.id {
-        return Err(err_response(
-            StatusCode::FORBIDDEN,
-            "Materi ini bukan bagian dari kelas yang Anda ikuti.",
-            vec![],
-        ));
-    }
+    let (kelas, default_tpl) = resolve_materi_access(&conn, &auth, m_kelas_id)?;
     let resolved_tpl = resolve_materi_template_config(
         &conn,
         &default_tpl,
@@ -1653,32 +1812,19 @@ async fn learner_unlock_materi(
 ) -> ApiResult<Json<ProgressOut>> {
     {
         let conn = state.db.lock();
-        let Some((kelas, _, _)) = load_enrolled_kelas(&conn, auth.id)? else {
-            return Err(err_response(
-                StatusCode::BAD_REQUEST,
-                "Anda harus memilih 1 kelas terlebih dahulu.",
-                vec![],
-            ));
-        };
+        let is_admin = auth.role == ROLE_ADMIN;
         let m_kelas: Option<i64> = conn
             .query_row(
-                "SELECT kelas_id FROM elearning_materi WHERE id = ?1 AND published = 1",
-                params![id],
+                "SELECT kelas_id FROM elearning_materi WHERE id = ?1 AND (?2 = 1 OR published = 1)",
+                params![id, if is_admin { 1 } else { 0 }],
                 |r| r.get(0),
             )
             .optional()
             .map_err(db_err)?;
-        match m_kelas {
-            Some(kid) if kid == kelas.id => {}
-            Some(_) => {
-                return Err(err_response(
-                    StatusCode::FORBIDDEN,
-                    "Materi ini bukan bagian dari kelas Anda.",
-                    vec![],
-                ));
-            }
-            None => return Err(err_response(StatusCode::NOT_FOUND, "Materi tidak ditemukan.", vec![])),
-        }
+        let Some(kid) = m_kelas else {
+            return Err(err_response(StatusCode::NOT_FOUND, "Materi tidak ditemukan.", vec![]));
+        };
+        resolve_materi_access(&conn, &auth, kid)?;
     }
 
     let mut social_username = String::new();
@@ -1726,18 +1872,10 @@ async fn learner_unlock_materi(
         ));
     }
 
-    let (new_fid, new_stored) = store_elearning_image_or_cert(
-        &state,
-        auth.id,
-        "elearning_proof",
-        id,
-        &original,
-        &mime,
-        &bytes,
-    )?;
+    let (new_stored, new_disk_path) = write_elearning_upload(&state.upload_dir, &original, &bytes)?;
 
     let now = epoch_seconds() as i64;
-    let res: ApiResult<(ProgressOut, Option<String>)> = (|| {
+    let res: ApiResult<(ProgressOut, Vec<String>)> = (|| {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(db_err)?;
         let old_fid: Option<i64> = tx
@@ -1749,13 +1887,15 @@ async fn learner_unlock_materi(
             .optional()
             .map_err(db_err)?
             .flatten();
-        let old_stored = match old_fid {
-            Some(fid) => tx
-                .query_row("SELECT stored_name FROM files WHERE id = ?1", params![fid], |r| r.get(0))
-                .optional()
-                .map_err(db_err)?,
-            None => None,
-        };
+        let new_fid = insert_elearning_file(
+            &tx,
+            auth.id,
+            ("elearning_proof", id),
+            &original,
+            &new_stored,
+            &mime,
+            bytes.len(),
+        )?;
 
         tx.execute(
             "INSERT INTO elearning_progress (user_id, materi_id, social_username, like_proof_file_id, gate_status, proof_status, audit_note, absen_at, updated_at)
@@ -1773,10 +1913,10 @@ async fn learner_unlock_materi(
         )
         .map_err(db_err)?;
 
-        if let Some(ofid) = old_fid {
-            tx.execute("DELETE FROM files WHERE id = ?1", params![ofid])
-                .map_err(db_err)?;
-        }
+        let old_stored = match old_fid {
+            Some(ofid) => collect_and_delete_file_ids(&tx, &[ofid])?,
+            None => Vec::new(),
+        };
         let progress = tx
             .query_row(
                 "SELECT id, user_id, materi_id, social_username, like_proof_file_id, gate_status, proof_status, audit_note, absen_at, updated_at
@@ -1792,13 +1932,11 @@ async fn learner_unlock_materi(
     let (progress, old_stored) = match res {
         Ok(ok) => ok,
         Err(e) => {
-            let _ = std::fs::remove_file(format!("{}/{}", state.upload_dir, new_stored));
+            let _ = std::fs::remove_file(&new_disk_path);
             return Err(e);
         }
     };
-    if let Some(old_name) = old_stored {
-        let _ = std::fs::remove_file(format!("{}/{}", state.upload_dir, old_name));
-    }
+    remove_uploaded_files(&state.upload_dir, &old_stored);
     state.db.audit(Some(auth.id), "elearning.unlock", "elearning_materi", id, &social_username);
     Ok(Json(progress))
 }
@@ -1811,20 +1949,35 @@ async fn learner_upload_lampiran(
 ) -> ApiResult<Json<Value>> {
     {
         let conn = state.db.lock();
-        let gate: Option<String> = conn
+        let is_admin = auth.role == ROLE_ADMIN;
+        let m_kelas: Option<i64> = conn
             .query_row(
-                "SELECT gate_status FROM elearning_progress WHERE user_id = ?1 AND materi_id = ?2",
-                params![auth.id, id],
+                "SELECT kelas_id FROM elearning_materi WHERE id = ?1 AND (?2 = 1 OR published = 1)",
+                params![id, if is_admin { 1 } else { 0 }],
                 |r| r.get(0),
             )
             .optional()
             .map_err(db_err)?;
-        if gate.as_deref() != Some("unlocked") {
-            return Err(err_response(
-                StatusCode::FORBIDDEN,
-                "Unggah screenshot bukti like terlebih dahulu sebelum mengunggah hasil karya.",
-                vec![],
-            ));
+        let Some(kid) = m_kelas else {
+            return Err(err_response(StatusCode::NOT_FOUND, "Materi tidak ditemukan.", vec![]));
+        };
+        resolve_materi_access(&conn, &auth, kid)?;
+        if !is_admin {
+            let gate: Option<String> = conn
+                .query_row(
+                    "SELECT gate_status FROM elearning_progress WHERE user_id = ?1 AND materi_id = ?2",
+                    params![auth.id, id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if gate.as_deref() != Some("unlocked") {
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "Unggah screenshot bukti like terlebih dahulu sebelum mengunggah hasil karya.",
+                    vec![],
+                ));
+            }
         }
     }
 
@@ -1862,15 +2015,47 @@ async fn learner_upload_lampiran(
         ));
     }
 
-    let (fid, _) = store_elearning_image_or_cert(
-        &state,
-        auth.id,
-        "elearning_lampiran",
-        id,
-        &original,
-        &mime,
-        &bytes,
-    )?;
+    let (stored_name, disk_path) = write_elearning_upload(&state.upload_dir, &original, &bytes)?;
+    let res: ApiResult<(i64, Vec<String>)> = (|| {
+        let mut conn = state.db.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT f.id FROM files f
+                 WHERE f.visibility = 'elearning'
+                   AND f.entity_type = 'elearning_lampiran'
+                   AND f.entity_id = ?1
+                   AND f.uploaded_by = ?2
+                   AND NOT EXISTS (SELECT 1 FROM elearning_submissions s WHERE s.lampiran_file_id = f.id)",
+            )
+            .map_err(db_err)?;
+        let stale_ids = stmt
+            .query_map(params![id, auth.id], |r| r.get::<_, i64>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        let stale_stored = collect_and_delete_file_ids(&tx, &stale_ids)?;
+        let fid = insert_elearning_file(
+            &tx,
+            auth.id,
+            ("elearning_lampiran", id),
+            &original,
+            &stored_name,
+            &mime,
+            bytes.len(),
+        )?;
+        tx.commit().map_err(db_err)?;
+        Ok((fid, stale_stored))
+    })();
+    let (fid, stale_stored) = match res {
+        Ok(ok) => ok,
+        Err(e) => {
+            let _ = std::fs::remove_file(&disk_path);
+            return Err(e);
+        }
+    };
+    remove_uploaded_files(&state.upload_dir, &stale_stored);
     Ok(Json(json!({
         "file_id": fid,
         "original_name": original,
@@ -1916,17 +2101,15 @@ async fn learner_submit_materi(
     }
 
     let now = epoch_seconds() as i64;
-    let out = {
+    let is_admin = auth.role == ROLE_ADMIN;
+    let (out, superseded_stored) = {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let Some((kelas, default_tpl, _)) = load_enrolled_kelas(&tx, auth.id)? else {
-            return Err(err_response(StatusCode::BAD_REQUEST, "Anda harus memilih 1 kelas terlebih dahulu.", vec![]));
-        };
         let m_row = tx
             .query_row(
                 "SELECT kelas_id, mode_aktivitas, template_id, template_override_json, form_schema_json
-                 FROM elearning_materi WHERE id = ?1 AND published = 1",
-                params![id],
+                 FROM elearning_materi WHERE id = ?1 AND (?2 = 1 OR published = 1)",
+                params![id, if is_admin { 1 } else { 0 }],
                 |r| {
                     Ok(MateriSubmitRow {
                         kelas_id: r.get(0)?,
@@ -1949,34 +2132,33 @@ async fn learner_submit_materi(
         else {
             return Err(err_response(StatusCode::NOT_FOUND, "Materi tidak ditemukan.", vec![]));
         };
-        if m_kelas_id != kelas.id {
-            return Err(err_response(StatusCode::FORBIDDEN, "Materi ini bukan bagian dari kelas Anda.", vec![]));
+        let (kelas, default_tpl) = resolve_materi_access(&tx, &auth, m_kelas_id)?;
+        if !is_admin {
+            let gate: Option<String> = tx
+                .query_row(
+                    "SELECT gate_status FROM elearning_progress WHERE user_id = ?1 AND materi_id = ?2",
+                    params![auth.id, id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if gate.as_deref() != Some("unlocked") {
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "Materi masih terkunci. Unggah screenshot bukti like yang valid terlebih dahulu.",
+                    vec![],
+                ));
+            }
         }
-        let gate: Option<String> = tx
+        let existing_sub: Option<(String, Option<i64>)> = tx
             .query_row(
-                "SELECT gate_status FROM elearning_progress WHERE user_id = ?1 AND materi_id = ?2",
+                "SELECT status, lampiran_file_id FROM elearning_submissions WHERE user_id = ?1 AND materi_id = ?2",
                 params![auth.id, id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(db_err)?;
-        if gate.as_deref() != Some("unlocked") {
-            return Err(err_response(
-                StatusCode::FORBIDDEN,
-                "Materi masih terkunci. Unggah screenshot bukti like yang valid terlebih dahulu.",
-                vec![],
-            ));
-        }
-        if let Some(existing_status) = tx
-            .query_row(
-                "SELECT status FROM elearning_submissions WHERE user_id = ?1 AND materi_id = ?2",
-                params![auth.id, id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db_err)?
-            && existing_status == "lulus"
-        {
+        if !is_admin && existing_sub.as_ref().is_some_and(|(st, _)| st == "lulus") {
             return Err(err_response(
                 StatusCode::CONFLICT,
                 "Submission untuk materi ini sudah dinyatakan lulus oleh admin.",
@@ -1986,8 +2168,9 @@ async fn learner_submit_materi(
         if let Some(fid) = input.lampiran_file_id {
             let owner_ok: Option<i64> = tx
                 .query_row(
-                    "SELECT uploaded_by FROM files WHERE id = ?1 AND visibility = 'elearning'",
-                    params![fid],
+                    "SELECT uploaded_by FROM files
+                     WHERE id = ?1 AND visibility = 'elearning' AND entity_type = 'elearning_lampiran' AND entity_id = ?2",
+                    params![fid, id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -2000,6 +2183,8 @@ async fn learner_submit_materi(
                 ));
             }
         }
+        let prev_lampiran_id = existing_sub.and_then(|(_, fid)| fid);
+        let effective_lampiran = input.lampiran_file_id.or(prev_lampiran_id);
 
         let resolved_tpl = resolve_materi_template_config(
             &tx,
@@ -2017,7 +2202,7 @@ async fn learner_submit_materi(
             lab_payload: &input.lab_payload,
             selected_tool: &selected_tool,
             design_url: &design_url,
-            lampiran_file_id: input.lampiran_file_id,
+            lampiran_file_id: effective_lampiran,
         });
 
         let ans_str = serde_json::to_string(&input.form_answers).unwrap_or_else(|_| "{}".to_string());
@@ -2032,14 +2217,37 @@ async fn learner_submit_materi(
                lab_payload_json = excluded.lab_payload_json,
                selected_tool = excluded.selected_tool,
                design_url = excluded.design_url,
-               lampiran_file_id = COALESCE(excluded.lampiran_file_id, elearning_submissions.lampiran_file_id),
+               lampiran_file_id = excluded.lampiran_file_id,
                auto_check_json = excluded.auto_check_json,
                auto_score = excluded.auto_score,
+               final_score = NULL,
+               dinilai_oleh = NULL,
                status = 'dikirim',
                updated_at = excluded.updated_at",
-            params![auth.id, id, ans_str, lab_str, selected_tool, design_url, input.lampiran_file_id, chk_str, auto_score, now],
+            params![auth.id, id, ans_str, lab_str, selected_tool, design_url, effective_lampiran, chk_str, auto_score, now],
         )
         .map_err(db_err)?;
+
+        let mut superseded_stored = Vec::new();
+        if let (Some(old_fid), Some(new_fid)) = (prev_lampiran_id, input.lampiran_file_id)
+            && old_fid != new_fid
+        {
+            let removable: Option<i64> = tx
+                .query_row(
+                    "SELECT f.id FROM files f
+                     WHERE f.id = ?1
+                       AND f.visibility = 'elearning'
+                       AND f.entity_type = 'elearning_lampiran'
+                       AND NOT EXISTS (SELECT 1 FROM elearning_submissions s WHERE s.lampiran_file_id = f.id)",
+                    params![old_fid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(rm_id) = removable {
+                superseded_stored = collect_and_delete_file_ids(&tx, &[rm_id])?;
+            }
+        }
 
         let sub = tx
             .query_row(
@@ -2051,8 +2259,9 @@ async fn learner_submit_materi(
             )
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
-        sub
+        (sub, superseded_stored)
     };
+    remove_uploaded_files(&state.upload_dir, &superseded_stored);
     state.db.audit(Some(auth.id), "elearning.submit", "elearning_materi", id, "");
     Ok(Json(out))
 }
@@ -2081,9 +2290,10 @@ async fn learner_download_own_file(
 async fn learner_get_sertifikat(
     auth: LearnerAuth,
     State(state): State<AppState>,
+    Query(filter): Query<KelasFilter>,
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock();
-    let Some((kelas, _, _)) = load_enrolled_kelas(&conn, auth.id)? else {
+    let Some((kelas, _, _)) = resolve_target_kelas(&conn, &auth, filter.kelas_id)? else {
         return Ok(Json(json!({ "sertifikat": Value::Null })));
     };
     let cert = conn
@@ -2101,10 +2311,11 @@ async fn learner_get_sertifikat(
 async fn learner_download_sertifikat(
     auth: LearnerAuth,
     State(state): State<AppState>,
+    Query(filter): Query<KelasFilter>,
 ) -> ApiResult<Response> {
     let file_id: Option<i64> = {
         let conn = state.db.lock();
-        let Some((kelas, _, _)) = load_enrolled_kelas(&conn, auth.id)? else {
+        let Some((kelas, _, _)) = resolve_target_kelas(&conn, &auth, filter.kelas_id)? else {
             return Err(err_response(StatusCode::NOT_FOUND, "Sertifikat belum tersedia.", vec![]));
         };
         conn.query_row(
@@ -2411,55 +2622,57 @@ pub struct AdminMateriOut {
     pub updated_at: i64,
 }
 
+const ADMIN_MATERI_SQL: &str = "
+SELECT m.id, m.kelas_id, k.nama, k.lab_type, k.default_template_json, m.urutan, m.judul, m.ringkasan,
+       m.platform, m.video_url, m.mode_aktivitas, m.template_id, m.template_override_json,
+       m.form_schema_json, m.wajib, m.published, m.dibuat_oleh, m.created_at, m.updated_at,
+       t.config_json
+FROM elearning_materi m
+JOIN elearning_kelas k ON k.id = m.kelas_id
+LEFT JOIN elearning_templates t ON t.id = m.template_id
+";
+
+fn admin_materi_from_row(r: &Row) -> rusqlite::Result<AdminMateriOut> {
+    let default_tpl: String = r.get(4)?;
+    let template_id: Option<i64> = r.get(11)?;
+    let override_raw: Option<String> = r.get(12)?;
+    let form_raw: String = r.get(13)?;
+    let tpl_raw: Option<String> = r.get(19)?;
+    let resolved_template = resolve_template_config_values(
+        &default_tpl,
+        tpl_raw.as_deref(),
+        override_raw.as_deref(),
+    );
+    let template_override = override_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    Ok(AdminMateriOut {
+        id: r.get(0)?,
+        kelas_id: r.get(1)?,
+        kelas_nama: r.get(2)?,
+        lab_type: r.get(3)?,
+        urutan: r.get(5)?,
+        judul: r.get(6)?,
+        ringkasan: r.get(7)?,
+        platform: r.get(8)?,
+        video_url: r.get(9)?,
+        mode_aktivitas: r.get(10)?,
+        template_id,
+        template_override,
+        resolved_template,
+        form_schema: parse_json_value(&form_raw, json!([])),
+        wajib: r.get::<_, i64>(14)? == 1,
+        published: r.get::<_, i64>(15)? == 1,
+        dibuat_oleh: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+    })
+}
+
 fn load_admin_materi_by_id(conn: &Connection, id: i64) -> ApiResult<AdminMateriOut> {
-    let row = conn
-        .query_row(
-            "SELECT m.id, m.kelas_id, k.nama, k.lab_type, k.default_template_json, m.urutan, m.judul, m.ringkasan,
-                    m.platform, m.video_url, m.mode_aktivitas, m.template_id, m.template_override_json,
-                    m.form_schema_json, m.wajib, m.published, m.dibuat_oleh, m.created_at, m.updated_at
-             FROM elearning_materi m
-             JOIN elearning_kelas k ON k.id = m.kelas_id
-             WHERE m.id = ?1",
-            params![id],
-            |r| {
-                let default_tpl: String = r.get(4)?;
-                let template_id: Option<i64> = r.get(11)?;
-                let override_raw: Option<String> = r.get(12)?;
-                let form_raw: String = r.get(13)?;
-                let resolved_template = resolve_materi_template_config(
-                    conn,
-                    &default_tpl,
-                    template_id,
-                    override_raw.as_deref(),
-                );
-                let template_override = override_raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                Ok(AdminMateriOut {
-                    id: r.get(0)?,
-                    kelas_id: r.get(1)?,
-                    kelas_nama: r.get(2)?,
-                    lab_type: r.get(3)?,
-                    urutan: r.get(5)?,
-                    judul: r.get(6)?,
-                    ringkasan: r.get(7)?,
-                    platform: r.get(8)?,
-                    video_url: r.get(9)?,
-                    mode_aktivitas: r.get(10)?,
-                    template_id,
-                    template_override,
-                    resolved_template,
-                    form_schema: parse_json_value(&form_raw, json!([])),
-                    wajib: r.get::<_, i64>(14)? == 1,
-                    published: r.get::<_, i64>(15)? == 1,
-                    dibuat_oleh: r.get(16)?,
-                    created_at: r.get(17)?,
-                    updated_at: r.get(18)?,
-                })
-            },
-        )
-        .map_err(db_err)?;
-    Ok(row)
+    let sql = format!("{ADMIN_MATERI_SQL} WHERE m.id = ?1");
+    conn.query_row(&sql, params![id], admin_materi_from_row)
+        .map_err(db_err)
 }
 
 async fn admin_list_materi(
@@ -2469,20 +2682,15 @@ async fn admin_list_materi(
 ) -> ApiResult<Json<Vec<AdminMateriOut>>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
     let conn = state.db.lock();
-    let mut stmt = conn
-        .prepare(
-            "SELECT id FROM elearning_materi WHERE (?1 IS NULL OR kelas_id = ?1) ORDER BY kelas_id ASC, urutan ASC, id ASC",
-        )
-        .map_err(db_err)?;
-    let ids = stmt
-        .query_map(params![filter.kelas_id], |r| r.get::<_, i64>(0))
+    let sql = format!(
+        "{ADMIN_MATERI_SQL} WHERE (?1 IS NULL OR m.kelas_id = ?1) ORDER BY m.kelas_id ASC, m.urutan ASC, m.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let items = stmt
+        .query_map(params![filter.kelas_id], admin_materi_from_row)
         .map_err(db_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_err)?;
-    let mut items = Vec::with_capacity(ids.len());
-    for mid in ids {
-        items.push(load_admin_materi_by_id(&conn, mid)?);
-    }
     Ok(Json(items))
 }
 
@@ -2505,7 +2713,9 @@ pub struct MateriInput {
     pub platform: Option<String>,
     pub video_url: Option<String>,
     pub mode_aktivitas: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub template_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub template_override: Option<Option<Value>>,
     pub form_schema: Option<Value>,
     pub wajib: Option<bool>,
@@ -2735,15 +2945,36 @@ async fn admin_delete_materi(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
-    {
-        let conn = state.db.lock();
-        let changed = conn
+    let stored_names = {
+        let mut conn = state.db.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT like_proof_file_id FROM elearning_progress WHERE materi_id = ?1 AND like_proof_file_id IS NOT NULL
+                 UNION
+                 SELECT lampiran_file_id FROM elearning_submissions WHERE materi_id = ?1 AND lampiran_file_id IS NOT NULL
+                 UNION
+                 SELECT id FROM files WHERE visibility = 'elearning' AND entity_type IN ('elearning_proof', 'elearning_lampiran') AND entity_id = ?1",
+            )
+            .map_err(db_err)?;
+        let file_ids = stmt
+            .query_map(params![id], |r| r.get::<_, i64>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+
+        let changed = tx
             .execute("DELETE FROM elearning_materi WHERE id = ?1", params![id])
             .map_err(db_err)?;
         if changed == 0 {
             return Err(err_response(StatusCode::NOT_FOUND, "Record not found.", vec![]));
         }
-    }
+        let stored_names = collect_and_delete_file_ids(&tx, &file_ids)?;
+        tx.commit().map_err(db_err)?;
+        stored_names
+    };
+    remove_uploaded_files(&state.upload_dir, &stored_names);
     state.db.audit(Some(auth.id), "elearning.materi.delete", "elearning_materi", id, "");
     Ok(Json(json!({ "ok": true })))
 }
@@ -2753,8 +2984,6 @@ pub struct ProofFilter {
     #[serde(default)]
     pub proof_status: String,
     pub kelas_id: Option<i64>,
-    #[serde(flatten)]
-    pub page: Pagination,
 }
 
 #[derive(Debug, Serialize)]
@@ -2781,6 +3010,7 @@ async fn admin_list_proofs(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(filter): Query<ProofFilter>,
+    Query(page): Query<Pagination>,
 ) -> ApiResult<Json<Vec<AdminProofItem>>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
     let status = filter.proof_status.trim().to_lowercase();
@@ -2799,7 +3029,7 @@ async fn admin_list_proofs(
         .map_err(db_err)?;
     let items = stmt
         .query_map(
-            params![status, filter.kelas_id, filter.page.limit(), filter.page.offset()],
+            params![status, filter.kelas_id, page.limit(), page.offset()],
             |r| {
                 Ok(AdminProofItem {
                     progress_id: r.get(0)?,
@@ -2882,8 +3112,6 @@ pub struct SubmissionFilter {
     pub materi_id: Option<i64>,
     #[serde(default)]
     pub status: String,
-    #[serde(flatten)]
-    pub page: Pagination,
 }
 
 #[derive(Debug, Serialize)]
@@ -2915,6 +3143,7 @@ async fn admin_list_submissions(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(filter): Query<SubmissionFilter>,
+    Query(page): Query<Pagination>,
 ) -> ApiResult<Json<Vec<AdminSubmissionItem>>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
     let status = filter.status.trim().to_lowercase();
@@ -2934,7 +3163,7 @@ async fn admin_list_submissions(
         .map_err(db_err)?;
     let items = stmt
         .query_map(
-            params![filter.kelas_id, filter.materi_id, status, filter.page.limit(), filter.page.offset()],
+            params![filter.kelas_id, filter.materi_id, status, page.limit(), page.offset()],
             |r| {
                 let ans: String = r.get(9)?;
                 let lab: String = r.get(10)?;
@@ -3054,6 +3283,7 @@ async fn admin_list_enrollments(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(filter): Query<KelasFilter>,
+    Query(page): Query<Pagination>,
 ) -> ApiResult<Json<Vec<AdminEnrollmentItem>>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
     let conn = state.db.lock();
@@ -3066,11 +3296,11 @@ async fn admin_list_enrollments(
              JOIN users u ON u.id = e.user_id
              JOIN elearning_kelas k ON k.id = e.kelas_id
              WHERE (?1 IS NULL OR e.kelas_id = ?1)
-             ORDER BY e.enrolled_at DESC",
+             ORDER BY e.enrolled_at DESC LIMIT ?2 OFFSET ?3",
         )
         .map_err(db_err)?;
     let items = stmt
-        .query_map(params![filter.kelas_id], |r| {
+        .query_map(params![filter.kelas_id, page.limit(), page.offset()], |r| {
             Ok(AdminEnrollmentItem {
                 user_id: r.get(0)?,
                 user_name: r.get(1)?,
@@ -3111,17 +3341,18 @@ async fn admin_list_sertifikat(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(filter): Query<KelasFilter>,
+    Query(page): Query<Pagination>,
 ) -> ApiResult<Json<Vec<SertifikatOut>>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
     let conn = state.db.lock();
     let mut stmt = conn
         .prepare(
             "SELECT id, kode, user_id, kelas_id, nama_peserta, nama_kelas, file_id, catatan, issued_at
-             FROM elearning_sertifikat WHERE (?1 IS NULL OR kelas_id = ?1) ORDER BY issued_at DESC",
+             FROM elearning_sertifikat WHERE (?1 IS NULL OR kelas_id = ?1) ORDER BY issued_at DESC LIMIT ?2 OFFSET ?3",
         )
         .map_err(db_err)?;
     let items = stmt
-        .query_map(params![filter.kelas_id], sertifikat_from_row)
+        .query_map(params![filter.kelas_id, page.limit(), page.offset()], sertifikat_from_row)
         .map_err(db_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_err)?;
@@ -3215,18 +3446,10 @@ async fn admin_upload_sertifikat(
         kode = format!("CERT-RISTI-{}", hex_token(4).to_uppercase());
     }
 
-    let (new_fid, new_stored) = store_elearning_image_or_cert(
-        &state,
-        auth.id,
-        "elearning_sertifikat",
-        uid,
-        &original,
-        &mime,
-        &bytes,
-    )?;
+    let (new_stored, new_disk_path) = write_elearning_upload(&state.upload_dir, &original, &bytes)?;
 
     let now = epoch_seconds() as i64;
-    let res: ApiResult<(SertifikatOut, Option<String>)> = (|| {
+    let res: ApiResult<(SertifikatOut, Vec<String>)> = (|| {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(db_err)?;
         let old_fid: Option<i64> = tx
@@ -3237,13 +3460,15 @@ async fn admin_upload_sertifikat(
             )
             .optional()
             .map_err(db_err)?;
-        let old_stored = match old_fid {
-            Some(fid) => tx
-                .query_row("SELECT stored_name FROM files WHERE id = ?1", params![fid], |r| r.get(0))
-                .optional()
-                .map_err(db_err)?,
-            None => None,
-        };
+        let new_fid = insert_elearning_file(
+            &tx,
+            auth.id,
+            ("elearning_sertifikat", uid),
+            &original,
+            &new_stored,
+            &mime,
+            bytes.len(),
+        )?;
 
         tx.execute(
             "INSERT INTO elearning_sertifikat (kode, user_id, kelas_id, nama_peserta, nama_kelas, file_id, catatan, uploaded_by, issued_at)
@@ -3260,10 +3485,10 @@ async fn admin_upload_sertifikat(
         )
         .map_err(db_err)?;
 
-        if let Some(ofid) = old_fid {
-            tx.execute("DELETE FROM files WHERE id = ?1", params![ofid])
-                .map_err(db_err)?;
-        }
+        let old_stored = match old_fid {
+            Some(ofid) => collect_and_delete_file_ids(&tx, &[ofid])?,
+            None => Vec::new(),
+        };
         let cert = tx
             .query_row(
                 "SELECT id, kode, user_id, kelas_id, nama_peserta, nama_kelas, file_id, catatan, issued_at
@@ -3279,13 +3504,11 @@ async fn admin_upload_sertifikat(
     let (cert, old_stored) = match res {
         Ok(ok) => ok,
         Err(e) => {
-            let _ = std::fs::remove_file(format!("{}/{}", state.upload_dir, new_stored));
+            let _ = std::fs::remove_file(&new_disk_path);
             return Err(e);
         }
     };
-    if let Some(old_name) = old_stored {
-        let _ = std::fs::remove_file(format!("{}/{}", state.upload_dir, old_name));
-    }
+    remove_uploaded_files(&state.upload_dir, &old_stored);
     state.db.audit(Some(auth.id), "elearning.sertifikat.upload", "elearning_sertifikat", cert.id, &cert.kode);
     Ok((StatusCode::CREATED, Json(cert)))
 }
@@ -3296,7 +3519,7 @@ async fn admin_delete_sertifikat(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     require_roles(&auth, &[ROLE_ADMIN])?;
-    let stored_name = {
+    let stored_names = {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(db_err)?;
         let fid: Option<i64> = tx
@@ -3306,20 +3529,13 @@ async fn admin_delete_sertifikat(
         let Some(fid) = fid else {
             return Err(err_response(StatusCode::NOT_FOUND, "Sertifikat tidak ditemukan.", vec![]));
         };
-        let stored: Option<String> = tx
-            .query_row("SELECT stored_name FROM files WHERE id = ?1", params![fid], |r| r.get(0))
-            .optional()
-            .map_err(db_err)?;
         tx.execute("DELETE FROM elearning_sertifikat WHERE id = ?1", params![id])
             .map_err(db_err)?;
-        tx.execute("DELETE FROM files WHERE id = ?1", params![fid])
-            .map_err(db_err)?;
+        let stored = collect_and_delete_file_ids(&tx, &[fid])?;
         tx.commit().map_err(db_err)?;
         stored
     };
-    if let Some(name) = stored_name {
-        let _ = std::fs::remove_file(format!("{}/{}", state.upload_dir, name));
-    }
+    remove_uploaded_files(&state.upload_dir, &stored_names);
     state.db.audit(Some(auth.id), "elearning.sertifikat.delete", "elearning_sertifikat", id, "");
     Ok(Json(json!({ "ok": true })))
 }
@@ -3844,5 +4060,1362 @@ mod tests {
         });
         assert_eq!(score_d, Some(100));
         assert_eq!(rep_d["manual_review_required"], true);
+    }
+
+    #[test]
+    fn cinema_timeline_rejects_under_min_and_out_of_order_duplicates() {
+        let mut tpl = default_cinema_template();
+        tpl.as_object_mut().unwrap().remove("camera_target");
+
+        // Only 3 clips (< min_clips=4) & duplicated out-of-order "Closing RisTI" before "B-Roll Kampus"
+        let (rep_bad, score_bad) = evaluate_submission(&EvalInput {
+            lab_type: "cinema",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tpl,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &json!({
+                "timeline_clips": [
+                    { "track": "video", "label": "Opening Shot", "start": 0 },
+                    { "track": "video", "label": "Closing RisTI", "start": 2 },
+                    { "track": "video", "label": "B-Roll Kampus", "start": 4 },
+                    { "track": "video", "label": "Closing RisTI", "start": 6 }
+                ]
+            }),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert!(score_bad.unwrap() < 100);
+        let checks = rep_bad["lab_checks"].as_array().unwrap();
+        assert_eq!(
+            checks.iter().find(|c| c["key"] == "timeline:order").unwrap()["passed"],
+            false
+        );
+
+        let (rep_short, _) = evaluate_submission(&EvalInput {
+            lab_type: "cinema",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tpl,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &json!({
+                "timeline_clips": [
+                    { "track": "video", "label": "Opening Shot", "start": 0 },
+                    { "track": "text", "label": "Judul", "start": 1 },
+                    { "track": "audio", "label": "BGM", "start": 0 }
+                ]
+            }),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(
+            rep_short["lab_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["key"] == "timeline:min_clips")
+                .unwrap()["passed"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn must_fix_regressions_nullable_patch_revisi_resubmit_and_file_tx() {
+        let tmp = std::env::temp_dir().join(format!("risti-el-mustfix-{}", epoch_seconds()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = crate::routes::build_router(test_state_with_dir(&tmp), &[]);
+        let admin_token = login_as(&app, "admin@risti.local", crate::auth::TEMP_ADMIN_PASSWORD).await;
+
+        let (_, kelas) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/elearning/kelas").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let design_id = kelas[3]["id"].as_i64().unwrap();
+
+        let (_, tpl) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/templates",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": design_id,
+                        "nama": "Preset Design Custom",
+                        "config": default_design_template()
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let tpl_id = tpl["id"].as_i64().unwrap();
+
+        // 1. Create materi with template_id + template_override, then clear both via PATCH null
+        let (st_m, m) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": design_id,
+                        "judul": "Poster & Wireframe RisTI",
+                        "platform": "instagram",
+                        "video_url": "https://www.instagram.com/reel/design01/",
+                        "mode_aktivitas": "lab_and_form",
+                        "template_id": tpl_id,
+                        "template_override": { "tool_policy": "figma" },
+                        "form_schema": [
+                            { "id": "q1", "type": "text", "question": "Tool utama?", "answer": "figma" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m, StatusCode::CREATED);
+        let mid = m["id"].as_i64().unwrap();
+        assert_eq!(m["template_id"], tpl_id);
+        assert!(m["template_override"].is_object());
+        assert_eq!(m["resolved_template"]["tool_policy"], "figma");
+        assert!(m["resolved_template"]["brief"].is_object());
+        assert!(m["resolved_template"]["wireframe_template"]["blocks"].as_array().is_some_and(|b| !b.is_empty()));
+
+        // Non-object template_override rejected with 400
+        let (st_bad_ov, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "PATCH",
+                    &format!("/api/admin/elearning/materi/{mid}"),
+                    &admin_token,
+                    r#"{"template_override":["invalid"]}"#,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_ov, StatusCode::BAD_REQUEST);
+
+        let (st_p, m_patched) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "PATCH",
+                    &format!("/api/admin/elearning/materi/{mid}"),
+                    &admin_token,
+                    r#"{"template_id":null,"template_override":null}"#,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK);
+        assert!(m_patched["template_id"].is_null());
+        assert!(m_patched["template_override"].is_null());
+        assert_eq!(m_patched["resolved_template"]["tool_policy"], "choice");
+
+        // Register two students in Design class
+        let mut stu_tokens = Vec::new();
+        let mut stu_ids = Vec::new();
+        for i in 1..=2 {
+            let (_, u) = read_json(
+                app.clone()
+                    .oneshot(authed(
+                        "POST",
+                        "/api/admin/auth/register",
+                        &admin_token,
+                        &format!(r#"{{"name":"Design {i}","email":"des{i}@risti.local","password":"password123","role":"anggota"}}"#),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            stu_ids.push(u["id"].as_i64().unwrap());
+            let tok = login_as(&app, &format!("des{i}@risti.local"), "password123").await;
+            let _ = app
+                .clone()
+                .oneshot(authed("POST", "/api/elearning/enroll", &tok, &format!(r#"{{"kelas_id":{design_id}}}"#)))
+                .await
+                .unwrap();
+            stu_tokens.push(tok);
+        }
+
+        // 2. Unlock + proof file cannot be abused as lampiran_file_id + fail -> grade revisi (40) -> resubmit without lampiran_file_id -> final_score NULL -> grade lulus without override -> 100
+        let (ct_p, body_p) = multipart_file("screenshot", "like.png", "image/png", &[0x89, b'P', b'N', b'G', 1], &[]);
+        let (st_p_ok, p_out) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{mid}/unlock"))
+                        .header("authorization", format!("Bearer {}", stu_tokens[0]))
+                        .header("content-type", ct_p)
+                        .body(Body::from(body_p))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_p_ok, StatusCode::OK);
+        let proof_fid = p_out["like_proof_file_id"].as_i64().unwrap();
+
+        let (st_bad_lamp, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{mid}/submit"),
+                    &stu_tokens[0],
+                    &json!({
+                        "form_answers": { "q1": "figma" },
+                        "lab_payload": {},
+                        "selected_tool": "figma",
+                        "lampiran_file_id": proof_fid
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_lamp, StatusCode::BAD_REQUEST);
+
+        let (ct_l, body_l) = multipart_file("file", "karya.png", "image/png", &[0x89, b'P', b'N', b'G', 2], &[]);
+        let (st_l, l_out) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{mid}/lampiran"))
+                        .header("authorization", format!("Bearer {}", stu_tokens[0]))
+                        .header("content-type", ct_l)
+                        .body(Body::from(body_l))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_l, StatusCode::OK);
+        let lamp_id = l_out["file_id"].as_i64().unwrap();
+
+        let (_, sub1) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{mid}/submit"),
+                    &stu_tokens[0],
+                    &json!({
+                        "form_answers": { "q1": "wrong" },
+                        "lab_payload": {},
+                        "selected_tool": "figma",
+                        "lampiran_file_id": lamp_id
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let sub_id = sub1["id"].as_i64().unwrap();
+        let _ = app
+            .clone()
+            .oneshot(authed(
+                "PATCH",
+                &format!("/api/admin/elearning/submissions/{sub_id}"),
+                &admin_token,
+                r#"{"status":"revisi","final_score":40,"feedback":"Perbaiki"}"#,
+            ))
+            .await
+            .unwrap();
+
+        let (st_sub2, sub2) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{mid}/submit"),
+                    &stu_tokens[0],
+                    &json!({
+                        "form_answers": { "q1": "figma" },
+                        "lab_payload": { "wireframe": { "blocks": [{ "id": "wf-1" }] } },
+                        "selected_tool": "figma"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sub2, StatusCode::OK);
+        assert_eq!(sub2["auto_score"], 100);
+        assert!(sub2["final_score"].is_null());
+        assert_eq!(sub2["lampiran_file_id"], lamp_id);
+
+        let (st_lulus, grd2) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "PATCH",
+                    &format!("/api/admin/elearning/submissions/{sub_id}"),
+                    &admin_token,
+                    r#"{"status":"lulus","feedback":"Oke"}"#,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_lulus, StatusCode::OK);
+        assert_eq!(grd2["final_score"], 100);
+
+        // 3. Duplicate kode on certificate upload must roll back files row and delete temp upload
+        let (ct_c1, body_c1) = multipart_file(
+            "file",
+            "c1.pdf",
+            "application/pdf",
+            b"%PDF-1.4\n",
+            &[("user_id", &stu_ids[0].to_string()), ("kelas_id", &design_id.to_string()), ("kode", "CERT-DUP-1")],
+        );
+        let (st_c1, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/admin/elearning/sertifikat")
+                        .header("authorization", format!("Bearer {admin_token}"))
+                        .header("content-type", ct_c1)
+                        .body(Body::from(body_c1))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_c1, StatusCode::CREATED);
+
+        let (st_fb, files_before) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/files", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_fb, StatusCode::OK, "files_before: {files_before}");
+        let db_count_before = files_before.as_array().unwrap().len();
+        let disk_count_before = std::fs::read_dir(&tmp).unwrap().count();
+
+        let (ct_c2, body_c2) = multipart_file(
+            "file",
+            "c2.pdf",
+            "application/pdf",
+            b"%PDF-1.4\n",
+            &[("user_id", &stu_ids[1].to_string()), ("kelas_id", &design_id.to_string()), ("kode", "CERT-DUP-1")],
+        );
+        let (st_c2, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/admin/elearning/sertifikat")
+                        .header("authorization", format!("Bearer {admin_token}"))
+                        .header("content-type", ct_c2)
+                        .body(Body::from(body_c2))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_c2, StatusCode::CONFLICT);
+
+        let (st_fa, files_after) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/files", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_fa, StatusCode::OK, "files_after: {files_after}");
+        assert_eq!(files_after.as_array().unwrap().len(), db_count_before);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), disk_count_before);
+
+        // Replacing student 1 certificate must delete the old cert file from DB and disk
+        let (ct_c3, body_c3) = multipart_file(
+            "file",
+            "c1_v2.pdf",
+            "application/pdf",
+            b"%PDF-1.4\nv2\n",
+            &[("user_id", &stu_ids[0].to_string()), ("kelas_id", &design_id.to_string()), ("kode", "CERT-DUP-1")],
+        );
+        let (st_c3, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/admin/elearning/sertifikat")
+                        .header("authorization", format!("Bearer {admin_token}"))
+                        .header("content-type", ct_c3)
+                        .body(Body::from(body_c3))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_c3, StatusCode::CREATED);
+
+        let (_, files_after_replace) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/files", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(files_after_replace.as_array().unwrap().len(), db_count_before);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), disk_count_before);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn negative_checks_network_and_programming_labs() {
+        let tpl_n = default_network_template();
+        let (rep_n, score_n) = evaluate_submission(&EvalInput {
+            lab_type: "network",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tpl_n,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &json!({
+                "nodes": [
+                    { "id": "r1", "type": "router", "label": "R-Core", "ip": "192.168.10.1", "mask": "255.255.255.0", "gateway": "", "vlan": 1 },
+                    { "id": "sw1", "type": "switch", "label": "SW-Lab", "ip": "", "mask": "", "gateway": "", "vlan": 1 },
+                    { "id": "pc1", "type": "pc", "label": "PC-01", "ip": "192.168.99.20", "mask": "255.255.255.0", "gateway": "192.168.10.1", "vlan": 1 },
+                    { "id": "srv1", "type": "server", "label": "Server-RisTI", "ip": "192.168.10.10", "mask": "255.255.255.0", "gateway": "192.168.10.1", "vlan": 1 }
+                ],
+                "links": [
+                    { "from": "r1", "to": "sw1", "cable": "straight" },
+                    { "from": "sw1", "to": "srv1", "cable": "straight" }
+                ]
+            }),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert!(score_n.unwrap() < 100, "network negative rep: {rep_n}");
+        let net_checks = rep_n["lab_checks"].as_array().unwrap();
+        assert_eq!(net_checks.iter().find(|c| c["key"] == "node:pc-01").unwrap()["passed"], false);
+        assert_eq!(net_checks.iter().find(|c| c["key"] == "link:pc-01-sw-lab").unwrap()["passed"], false);
+        assert_eq!(net_checks.iter().find(|c| c["key"] == "ping:pc-01->server-risti").unwrap()["passed"], false);
+
+        let tpl_p = default_programming_template();
+        let (rep_p, score_p) = evaluate_submission(&EvalInput {
+            lab_type: "programming",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tpl_p,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &json!({
+                "use_bootstrap": false,
+                "files": {
+                    "html": "<div>Tanpa komponen wajib</div>",
+                    "css": "",
+                    "js": "console.log('idle');"
+                }
+            }),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert!(score_p.unwrap() < 100, "prog negative rep: {rep_p}");
+        let prog_checks = rep_p["lab_checks"].as_array().unwrap();
+        assert_eq!(prog_checks.iter().find(|c| c["key"] == "code:bootstrap").unwrap()["passed"], false);
+        assert_eq!(prog_checks.iter().find(|c| c["key"] == "code:html:0").unwrap()["passed"], false);
+        assert_eq!(prog_checks.iter().find(|c| c["key"] == "code:html:1").unwrap()["passed"], false);
+        assert_eq!(prog_checks.iter().find(|c| c["key"] == "code:js:2").unwrap()["passed"], false);
+    }
+
+    #[tokio::test]
+    async fn should_fix_orphan_cleanup_and_non_n_plus_one_endpoints() {
+        let tmp = std::env::temp_dir().join(format!("risti-el-shouldfix-{}-{}", epoch_seconds(), hex_token(4)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = crate::routes::build_router(test_state_with_dir(&tmp), &[]);
+        let admin_token = login_as(&app, "admin@risti.local", crate::auth::TEMP_ADMIN_PASSWORD).await;
+
+        let (st_str, str_out) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/organisasi/struktur").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_str, StatusCode::OK);
+        assert_eq!(str_out["filter"], "all");
+
+        let (_, kelas) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/elearning/kelas").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let design_id = kelas[3]["id"].as_i64().unwrap();
+
+        let (st_m1, m1) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": design_id,
+                        "judul": "Materi Cleanup 1",
+                        "platform": "instagram",
+                        "video_url": "https://www.instagram.com/reel/cleanup1/",
+                        "mode_aktivitas": "lab_and_form"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::CREATED);
+        let mid = m1["id"].as_i64().unwrap();
+
+        let (st_m2, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": design_id,
+                        "judul": "Materi Cleanup 2",
+                        "platform": "tiktok",
+                        "video_url": "https://www.tiktok.com/@risti/video/2",
+                        "mode_aktivitas": "form_only"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m2, StatusCode::CREATED);
+
+        let (st_list, list_out) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "GET",
+                    &format!("/api/admin/elearning/materi?kelas_id={design_id}"),
+                    &admin_token,
+                    "",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(list_out.as_array().unwrap().len(), 2);
+        assert!(list_out[0]["resolved_template"].is_object());
+
+        let _ = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/admin/auth/register",
+                &admin_token,
+                r#"{"name":"Cleanup Student","email":"cleanup@risti.local","password":"password123","role":"anggota"}"#,
+            ))
+            .await
+            .unwrap();
+        let stu_tok = login_as(&app, "cleanup@risti.local", "password123").await;
+        let _ = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/elearning/enroll",
+                &stu_tok,
+                &format!(r#"{{"kelas_id":{design_id}}}"#),
+            ))
+            .await
+            .unwrap();
+
+        // Unlock -> creates like_proof file
+        let (ct_p, body_p) = multipart_file("screenshot", "like.png", "image/png", &[0x89, b'P', b'N', b'G', 1], &[]);
+        let (st_u, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{mid}/unlock"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_p)
+                        .body(Body::from(body_p))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::OK);
+
+        // Repeated /lampiran upload before submit must delete previous unsubmitted lampiran (L1)
+        let (ct_l1, body_l1) = multipart_file("file", "karya1.png", "image/png", &[0x89, b'P', b'N', b'G', 2], &[]);
+        let (_, l1) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{mid}/lampiran"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_l1)
+                        .body(Body::from(body_l1))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let l1_id = l1["file_id"].as_i64().unwrap();
+
+        let (ct_l2, body_l2) = multipart_file("file", "karya2.png", "image/png", &[0x89, b'P', b'N', b'G', 3], &[]);
+        let (_, l2) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{mid}/lampiran"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_l2)
+                        .body(Body::from(body_l2))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let l2_id = l2["file_id"].as_i64().unwrap();
+
+        let (_, files_after_reupload) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/files", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let ids1: Vec<i64> = files_after_reupload
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids1.len(), 2);
+        assert!(!ids1.contains(&l1_id));
+        assert!(ids1.contains(&l2_id));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 2);
+
+        // Submit L2 -> upload L3 (L2 kept until submit replaces it) -> resubmit L3 deletes L2
+        let (st_s1, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{mid}/submit"),
+                    &stu_tok,
+                    &json!({
+                        "form_answers": {},
+                        "lab_payload": { "wireframe": { "blocks": [{ "id": "b1" }] } },
+                        "selected_tool": "figma",
+                        "lampiran_file_id": l2_id
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK);
+
+        let (ct_l3, body_l3) = multipart_file("file", "karya3.png", "image/png", &[0x89, b'P', b'N', b'G', 4], &[]);
+        let (_, l3) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{mid}/lampiran"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_l3)
+                        .body(Body::from(body_l3))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let l3_id = l3["file_id"].as_i64().unwrap();
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 3);
+
+        let (st_s2, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{mid}/submit"),
+                    &stu_tok,
+                    &json!({
+                        "form_answers": {},
+                        "lab_payload": { "wireframe": { "blocks": [{ "id": "b2" }] } },
+                        "selected_tool": "figma",
+                        "lampiran_file_id": l3_id
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s2, StatusCode::OK);
+
+        let (_, files_after_resubmit) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/files", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let ids2: Vec<i64> = files_after_resubmit
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids2.len(), 2);
+        assert!(!ids2.contains(&l2_id));
+        assert!(ids2.contains(&l3_id));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 2);
+
+        // Delete materi -> cascades progress + submission AND removes proof + L3 from files + disk
+        let (st_del, _) = read_json(
+            app.clone()
+                .oneshot(authed("DELETE", &format!("/api/admin/elearning/materi/{mid}"), &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK);
+
+        let (_, files_after_del) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/files", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(files_after_del.as_array().unwrap().len(), 0);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn template_override_merges_partial_and_empty_objects_with_base() {
+        let base = default_design_template().to_string();
+        let kept = resolve_template_config_values(&base, None, Some("{}"));
+        assert_eq!(kept["tool_policy"], "choice");
+        assert!(kept["wireframe_template"]["blocks"].is_array());
+
+        let merged = resolve_template_config_values(
+            &base,
+            Some(r#"{"tool_policy":"canva","rubric":["A"]}"#),
+            Some(r#"{"tool_policy":"figma"}"#),
+        );
+        assert_eq!(merged["tool_policy"], "figma");
+        assert_eq!(merged["rubric"], json!(["A"]));
+    }
+
+    #[test]
+    fn review_fixes_cinema_enabled_modes_and_form_edge_cases() {
+        // 1. Virtual Camera only: disabled timeline_target must not lower score
+        let mut cam_only = default_cinema_template();
+        cam_only["enabled_modes"] = json!(["virtual_camera"]);
+        let (rep_cam, score_cam) = evaluate_submission(&EvalInput {
+            lab_type: "cinema",
+            mode_aktivitas: "lab_and_form",
+            template_config: &cam_only,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &json!({
+                "camera": { "iso": 400, "aperture": 2.8, "kelvin": 5000, "shutter": "1/100", "focal_mm": 50, "grid": "thirds" }
+            }),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(score_cam, Some(100), "cam_only rep: {rep_cam}");
+        assert!(
+            rep_cam["lab_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["key"].as_str().unwrap_or("").starts_with("camera:"))
+        );
+
+        // 2. Timeline Editor only: disabled camera_target must not lower score
+        let mut tl_only = default_cinema_template();
+        tl_only["enabled_modes"] = json!(["timeline_editor"]);
+        let (rep_tl, score_tl) = evaluate_submission(&EvalInput {
+            lab_type: "cinema",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tl_only,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &json!({
+                "timeline_clips": [
+                    { "track": "video", "label": "Opening Shot", "start": 0 },
+                    { "track": "video", "label": "B-Roll Kampus", "start": 4 },
+                    { "track": "video", "label": "Closing RisTI", "start": 8 },
+                    { "track": "text", "label": "Judul", "start": 1 },
+                    { "track": "audio", "label": "BGM", "start": 0 }
+                ]
+            }),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(score_tl, Some(100), "tl_only rep: {rep_tl}");
+        assert!(
+            rep_tl["lab_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["key"].as_str().unwrap_or("").starts_with("timeline:"))
+        );
+
+        // 3. Number questions without answer key are manual; design form_only sets manual_review_required=false when all auto-checked
+        let (rep_num, score_num) = evaluate_submission(&EvalInput {
+            lab_type: "design",
+            mode_aktivitas: "form_only",
+            template_config: &json!({}),
+            form_schema: &json!([
+                { "id": "q1", "type": "number", "question": "Ukuran PX?" },
+                { "id": "q2", "type": "number", "question": "Margin?", "answer": "" }
+            ]),
+            form_answers: &json!({ "q1": 100, "q2": 16 }),
+            lab_payload: &json!({}),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(score_num, None);
+        assert_eq!(rep_num["manual_items_count"], 2);
+        assert_eq!(rep_num["manual_review_required"], true);
+
+        let (rep_df, score_df) = evaluate_submission(&EvalInput {
+            lab_type: "design",
+            mode_aktivitas: "form_only",
+            template_config: &json!({}),
+            form_schema: &json!([
+                { "id": "q1", "type": "text", "question": "Prinsip?", "answer": "kontras" }
+            ]),
+            form_answers: &json!({ "q1": "Kontras" }),
+            lab_payload: &json!({}),
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(score_df, Some(100));
+        assert_eq!(rep_df["manual_review_required"], false);
+    }
+
+    #[tokio::test]
+    async fn review_fixes_lampiran_scope_and_admin_pagination() {
+        let tmp = std::env::temp_dir().join(format!("risti-el-revfix-{}-{}", epoch_seconds(), hex_token(4)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = crate::routes::build_router(test_state_with_dir(&tmp), &[]);
+        let admin_token = login_as(&app, "admin@risti.local", crate::auth::TEMP_ADMIN_PASSWORD).await;
+
+        let (_, kelas) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/elearning/kelas").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let design_id = kelas[3]["id"].as_i64().unwrap();
+
+        let (_, m1) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": design_id,
+                        "judul": "Materi Rev 1",
+                        "platform": "instagram",
+                        "video_url": "https://www.instagram.com/reel/rev1/",
+                        "mode_aktivitas": "lab_and_form"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let m1_id = m1["id"].as_i64().unwrap();
+
+        let (_, m2) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": design_id,
+                        "judul": "Materi Rev 2",
+                        "platform": "tiktok",
+                        "video_url": "https://www.tiktok.com/@risti/video/rev2",
+                        "mode_aktivitas": "form_only",
+                        "form_schema": [{ "id": "q1", "type": "text", "question": "OK?", "answer": "ok" }]
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let m2_id = m2["id"].as_i64().unwrap();
+
+        let _ = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/admin/auth/register",
+                &admin_token,
+                r#"{"name":"Rev Student","email":"rev@risti.local","password":"password123","role":"anggota"}"#,
+            ))
+            .await
+            .unwrap();
+        let stu_tok = login_as(&app, "rev@risti.local", "password123").await;
+        let _ = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/elearning/enroll",
+                &stu_tok,
+                &format!(r#"{{"kelas_id":{design_id}}}"#),
+            ))
+            .await
+            .unwrap();
+
+        // Unlock both lessons
+        let (ct_p1, body_p1) = multipart_file("screenshot", "p1.png", "image/png", &[0x89, b'P', b'N', b'G', 1], &[]);
+        let (st_u1, p1) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{m1_id}/unlock"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_p1)
+                        .body(Body::from(body_p1))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_u1, StatusCode::OK);
+        let p1_fid = p1["like_proof_file_id"].as_i64().unwrap();
+
+        let (ct_p2, body_p2) = multipart_file("screenshot", "p2.png", "image/png", &[0x89, b'P', b'N', b'G', 2], &[]);
+        let (st_u2, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{m2_id}/unlock"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_p2)
+                        .body(Body::from(body_p2))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_u2, StatusCode::OK);
+
+        // Upload lampiran for M1
+        let (ct_l1, body_l1) = multipart_file("file", "l1.png", "image/png", &[0x89, b'P', b'N', b'G', 3], &[]);
+        let (_, l1) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/elearning/materi/{m1_id}/lampiran"))
+                        .header("authorization", format!("Bearer {stu_tok}"))
+                        .header("content-type", ct_l1)
+                        .body(Body::from(body_l1))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let l1_fid = l1["file_id"].as_i64().unwrap();
+
+        // Reject proof file and cross-lesson lampiran as lampiran_file_id -> 400
+        let (st_bad_proof, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{m2_id}/submit"),
+                    &stu_tok,
+                    &json!({ "form_answers": { "q1": "ok" }, "lampiran_file_id": p1_fid }).to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_proof, StatusCode::BAD_REQUEST);
+
+        let (st_cross_lesson, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{m2_id}/submit"),
+                    &stu_tok,
+                    &json!({ "form_answers": { "q1": "ok" }, "lampiran_file_id": l1_fid }).to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cross_lesson, StatusCode::BAD_REQUEST);
+
+        // Valid submissions for M1 and M2
+        let (st_s1, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{m1_id}/submit"),
+                    &stu_tok,
+                    &json!({
+                        "form_answers": {},
+                        "lab_payload": { "wireframe": { "blocks": [{ "id": "b1" }] } },
+                        "selected_tool": "figma",
+                        "lampiran_file_id": l1_fid
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK);
+
+        let (st_s2, _) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{m2_id}/submit"),
+                    &stu_tok,
+                    &json!({ "form_answers": { "q1": "ok" } }).to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s2, StatusCode::OK);
+
+        // Admin pagination query params limit & offset must succeed (200) and page cleanly
+        let (st_pr0, pr0) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/proofs?limit=1&offset=0", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pr0, StatusCode::OK);
+        let (st_pr1, pr1) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/proofs?limit=1&offset=1", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pr1, StatusCode::OK);
+        assert_eq!(pr0.as_array().unwrap().len(), 1);
+        assert_eq!(pr1.as_array().unwrap().len(), 1);
+        assert_ne!(pr0[0]["progress_id"], pr1[0]["progress_id"]);
+
+        let (st_sb0, sb0) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/submissions?limit=1&offset=0", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sb0, StatusCode::OK);
+        let (st_sb1, sb1) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/submissions?limit=1&offset=1", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sb1, StatusCode::OK);
+        assert_eq!(sb0.as_array().unwrap().len(), 1);
+        assert_eq!(sb1.as_array().unwrap().len(), 1);
+        assert_ne!(sb0[0]["id"], sb1[0]["id"]);
+
+        let (st_en0, en0) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/enrollments?limit=1&offset=0", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_en0, StatusCode::OK);
+        assert_eq!(en0.as_array().unwrap().len(), 1);
+        let (st_en1, en1) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/enrollments?limit=1&offset=1", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_en1, StatusCode::OK);
+        assert_eq!(en1.as_array().unwrap().len(), 0);
+
+        let (st_cert0, cert0) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/admin/elearning/sertifikat?limit=1&offset=0", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cert0, StatusCode::OK);
+        assert!(cert0.is_array());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn router_on_a_stick_cross_subnet_ping_matches_connected_component() {
+        let tpl = json!({
+            "expected_config": {
+                "required_pings": [{ "from_label": "PC-01", "to_label": "Server-RisTI" }]
+            }
+        });
+        let connected = json!({
+            "nodes": [
+                { "id": "pc1", "type": "pc", "label": "PC-01", "ip": "192.168.10.20", "mask": "255.255.255.0", "gateway": "192.168.10.1" },
+                { "id": "sw1", "type": "switch", "label": "SW-Lab", "ip": "", "mask": "", "gateway": "" },
+                { "id": "srv1", "type": "server", "label": "Server-RisTI", "ip": "192.168.20.10", "mask": "255.255.255.0", "gateway": "192.168.20.1" },
+                { "id": "r1", "type": "router", "label": "R-Core", "ip": "192.168.10.1", "mask": "255.255.255.0", "gateway": "" }
+            ],
+            "links": [
+                { "from": "pc1", "to": "sw1", "cable": "straight" },
+                { "from": "sw1", "to": "srv1", "cable": "straight" },
+                { "from": "sw1", "to": "r1", "cable": "straight" }
+            ]
+        });
+        let (rep_ok, score_ok) = evaluate_submission(&EvalInput {
+            lab_type: "network",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tpl,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &connected,
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(score_ok, Some(100), "router-on-a-stick ping should pass: {rep_ok}");
+
+        let disconnected_router = json!({
+            "nodes": connected["nodes"],
+            "links": [
+                { "from": "pc1", "to": "sw1", "cable": "straight" },
+                { "from": "sw1", "to": "srv1", "cable": "straight" }
+            ]
+        });
+        let (_, score_no_router) = evaluate_submission(&EvalInput {
+            lab_type: "network",
+            mode_aktivitas: "lab_and_form",
+            template_config: &tpl,
+            form_schema: &json!([]),
+            form_answers: &json!({}),
+            lab_payload: &disconnected_router,
+            selected_tool: "",
+            design_url: "",
+            lampiran_file_id: None,
+        });
+        assert_eq!(score_no_router, Some(0));
+    }
+
+    #[tokio::test]
+    async fn admin_can_open_and_submit_all_classes_without_conflict() {
+        let tmp = std::env::temp_dir().join(format!("risti-el-admin-multi-{}", epoch_seconds()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = crate::routes::build_router(test_state_with_dir(&tmp), &[]);
+        let admin_token = login_as(&app, "admin@risti.local", crate::auth::TEMP_ADMIN_PASSWORD).await;
+        let (_, kelas_list) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/elearning/kelas").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let k_net = kelas_list.as_array().unwrap().iter().find(|k| k["slug"] == "it-network").unwrap()["id"].as_i64().unwrap();
+        let k_prog = kelas_list.as_array().unwrap().iter().find(|k| k["slug"] == "programming").unwrap()["id"].as_i64().unwrap();
+
+        let (st_m1, m1) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": k_net,
+                        "judul": "Net Admin Test",
+                        "platform": "instagram",
+                        "video_url": "https://www.instagram.com/risti.ung/",
+                        "mode_aktivitas": "form_only",
+                        "form_schema": [{ "id": "q1", "type": "text", "question": "Port HTTP?", "answer": "80" }]
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::CREATED);
+        let m1_id = m1["id"].as_i64().unwrap();
+
+        let (st_m2, m2) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    "/api/admin/elearning/materi",
+                    &admin_token,
+                    &json!({
+                        "kelas_id": k_prog,
+                        "judul": "Prog Admin Test",
+                        "platform": "tiktok",
+                        "video_url": "https://www.tiktok.com/@risti.ung",
+                        "mode_aktivitas": "form_only",
+                        "form_schema": [{ "id": "q1", "type": "number", "question": "2+2?", "answer": 4 }]
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m2, StatusCode::CREATED);
+        let m2_id = m2["id"].as_i64().unwrap();
+
+        // Admin enrolled in IT Network can still inspect and submit Programming directly.
+        let (st_enr, _) = read_json(
+            app.clone()
+                .oneshot(authed("POST", "/api/elearning/enroll", &admin_token, &format!(r#"{{"kelas_id":{k_net}}}"#)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_enr, StatusCode::CREATED);
+
+        let (st_me_prog, me_prog) = read_json(
+            app.clone()
+                .oneshot(authed("GET", &format!("/api/elearning/me?kelas_id={k_prog}"), &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_me_prog, StatusCode::OK);
+        assert_eq!(me_prog["kelas"]["id"], k_prog);
+
+        let (st_lm_all, lm_all) = read_json(
+            app.clone()
+                .oneshot(authed("GET", "/api/elearning/materi", &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_lm_all, StatusCode::OK);
+        let all_ids: Vec<i64> = lm_all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert!(all_ids.contains(&m1_id) && all_ids.contains(&m2_id));
+
+        let (st_lm, lm_prog) = read_json(
+            app.clone()
+                .oneshot(authed("GET", &format!("/api/elearning/materi?kelas_id={k_prog}"), &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_lm, StatusCode::OK);
+        assert_eq!(lm_prog.as_array().unwrap()[0]["id"], m2_id);
+
+        // Open and submit Programming lesson directly without proof unlock.
+        let (st_det, det) = read_json(
+            app.clone()
+                .oneshot(authed("GET", &format!("/api/elearning/materi/{m2_id}"), &admin_token, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_det, StatusCode::OK);
+        assert_eq!(det["kelas"]["id"], k_prog);
+
+        let (st_sub, sub) = read_json(
+            app.clone()
+                .oneshot(authed(
+                    "POST",
+                    &format!("/api/elearning/materi/{m2_id}/submit"),
+                    &admin_token,
+                    &json!({ "form_answers": { "q1": 4 } }).to_string(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK);
+        assert_eq!(sub["auto_score"], 100);
+
+        // Non-admin learner stays locked to 1 class & mandatory like gate.
+        let _ = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/admin/auth/register",
+                &admin_token,
+                r#"{"name":"Siswa Lock","email":"lock@risti.local","password":"password123","role":"anggota"}"#,
+            ))
+            .await
+            .unwrap();
+        let stu_tok = login_as(&app, "lock@risti.local", "password123").await;
+        let _ = app
+            .clone()
+            .oneshot(authed("POST", "/api/elearning/enroll", &stu_tok, &format!(r#"{{"kelas_id":{k_net}}}"#)))
+            .await
+            .unwrap();
+        let (st_stu_switch, _) = read_json(
+            app.clone()
+                .oneshot(authed("POST", "/api/elearning/enroll", &stu_tok, &format!(r#"{{"kelas_id":{k_prog}}}"#)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_stu_switch, StatusCode::CONFLICT);
+        let (st_stu_cross, _) = read_json(
+            app.clone()
+                .oneshot(authed("GET", &format!("/api/elearning/materi/{m2_id}"), &stu_tok, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_stu_cross, StatusCode::FORBIDDEN);
+        let (st_stu_locked, _) = read_json(
+            app.oneshot(authed("POST", &format!("/api/elearning/materi/{m1_id}/submit"), &stu_tok, r#"{"form_answers":{"q1":"80"}}"#))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_stu_locked, StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

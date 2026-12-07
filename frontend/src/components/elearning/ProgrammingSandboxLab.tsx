@@ -3,52 +3,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Code2, Play, RotateCcw, Terminal } from "lucide-react";
 import type { ProgrammingTemplateConfig } from "@/lib/elearning-types";
-
-type TrackKey = "html" | "css" | "js";
-
-function buildSrcDoc(
-  files: Record<TrackKey, string>,
-  useBootstrap: boolean,
-  channelId: string,
-): string {
-  const bootstrapTag = useBootstrap
-    ? `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" />`
-    : "";
-  // Safe postMessage console bridge scoped by channelId inside sandbox="allow-scripts".
-  const bridgeScript = `
-<script>
-(function(){
-  const cid = ${JSON.stringify(channelId)};
-  const send = (level, args) => {
-    try {
-      parent.postMessage({ __ristiTryit: cid, level, text: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ') }, '*');
-    } catch (_) {}
-  };
-  const origLog = console.log;
-  const origErr = console.error;
-  console.log = function(...a){ send('log', a); origLog.apply(console, a); };
-  console.error = function(...a){ send('error', a); origErr.apply(console, a); };
-  window.addEventListener('error', (e) => send('error', [e.message]));
-})();
-</script>`;
-  const safeHtml = files.html || "";
-  const safeCss = files.css || "";
-  const safeJs = (files.js || "").replace(/<\/script>/gi, "<\\/script>");
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  ${bootstrapTag}
-  <style>${safeCss}</style>
-</head>
-<body>
-  ${safeHtml}
-  ${bridgeScript}
-  <script>${safeJs}</script>
-</body>
-</html>`;
-}
+import {
+  buildSrcDoc,
+  defaultProgrammingFiles,
+  type ProgrammingTrackKey as TrackKey,
+} from "@/lib/elearning-lab-helpers";
 
 export default function ProgrammingSandboxLab({
   template,
@@ -63,11 +22,7 @@ export default function ProgrammingSandboxLab({
     (t): t is TrackKey => t === "html" || t === "css" || t === "js",
   );
   const starter: Record<TrackKey, string> = useMemo(
-    () => ({
-      html: template.starter_files?.html ?? "<h1>Halo RisTI</h1>",
-      css: template.starter_files?.css ?? "",
-      js: template.starter_files?.js ?? "",
-    }),
+    () => defaultProgrammingFiles({ starter_files: template.starter_files }),
     [template.starter_files],
   );
 
@@ -100,7 +55,9 @@ export default function ProgrammingSandboxLab({
     ),
   );
   const [logs, setLogs] = useState<{ level: string; text: string }[]>([]);
+  const [runSeq, setRunSeq] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     function onMsg(event: MessageEvent) {
@@ -122,6 +79,7 @@ export default function ProgrammingSandboxLab({
   function runPreview(nextFiles = files, nextBs = useBootstrap) {
     setLogs([]);
     setRenderedDoc(buildSrcDoc(nextFiles, nextBs, channelId));
+    setRunSeq((n) => n + 1);
   }
 
   const lineCount = Math.max(8, (files[activeTab] || "").split("\n").length);
@@ -196,7 +154,10 @@ export default function ProgrammingSandboxLab({
             ))}
           </div>
           <div className="flex h-[390px] overflow-hidden font-mono text-xs">
-            <div className="select-none border-r border-slate-800 bg-[#181A20] px-2.5 py-3 text-right leading-6 text-slate-500">
+            <div
+              ref={gutterRef}
+              className="overflow-hidden select-none border-r border-slate-800 bg-[#181A20] px-2.5 py-3 text-right leading-6 text-slate-500"
+            >
               {Array.from({ length: lineCount }).map((_, idx) => (
                 <div key={idx}>{idx + 1}</div>
               ))}
@@ -204,6 +165,9 @@ export default function ProgrammingSandboxLab({
             <textarea
               value={files[activeTab]}
               onChange={(e) => sync({ ...files, [activeTab]: e.target.value }, useBootstrap)}
+              onScroll={(e) => {
+                if (gutterRef.current) gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+              }}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                   e.preventDefault();
@@ -211,7 +175,7 @@ export default function ProgrammingSandboxLab({
                 }
               }}
               spellCheck={false}
-              className="h-full w-full resize-none bg-[#1D2026] p-3 leading-6 text-slate-100 focus:outline-none"
+              className="h-full w-full resize-none overflow-x-auto whitespace-pre bg-[#1D2026] p-3 leading-6 text-slate-100 focus:outline-none"
             />
           </div>
         </div>
@@ -222,6 +186,7 @@ export default function ProgrammingSandboxLab({
             Result Preview
           </div>
           <iframe
+            key={runSeq}
             ref={iframeRef}
             title="Programming Sandbox Preview"
             sandbox="allow-scripts"

@@ -20,6 +20,7 @@ use crate::auth::{
 };
 use crate::common::{
     ApiResult, Pagination, clean, db_err, epoch_seconds, err_response, hex_token, is_valid_email,
+    sanitize_upload_name,
 };
 use crate::organisasi::load_profil_organisasi;
 use crate::routes::AppState;
@@ -171,15 +172,6 @@ fn load_pendaftar_by_user(conn: &rusqlite::Connection, user_id: i64) -> ApiResul
                 vec![],
             )
         })
-}
-
-fn sanitize_upload_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    base.chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
 
 fn serve_berkas(

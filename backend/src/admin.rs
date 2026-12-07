@@ -15,10 +15,13 @@ use chrono::Utc;
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthUser, ROLE_ADMIN, ROLES, hash_password, new_session_token, require_roles, verify_password};
+use crate::auth::{
+    AuthUser, LearnerAuth, ROLE_ADMIN, ROLES, hash_password, new_session_token, require_roles,
+    verify_password,
+};
 use crate::common::{
     ApiResult, Pagination, clean, db_err, epoch_seconds, err_response, hex_token, is_valid_email,
-    valid_date, valid_month, valid_time,
+    sanitize_upload_name, valid_date, valid_month, valid_time,
 };
 use crate::data::InquiryRecord;
 use crate::routes::AppState;
@@ -167,11 +170,51 @@ pub struct LoginOut {
     pub user: UserOut,
 }
 
+const MAX_LOGIN_FAILURES: u32 = 10;
+const LOGIN_WINDOW_SECS: u64 = 300;
+const MAX_TRACKED_LOGIN_EMAILS: usize = 1000;
+
+fn record_login_failure(state: &AppState, email: &str, now: u64) {
+    let mut failures = state.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+    if failures.len() >= MAX_TRACKED_LOGIN_EMAILS {
+        failures.retain(|_, (_, start)| now.saturating_sub(*start) < LOGIN_WINDOW_SECS);
+        if failures.len() >= MAX_TRACKED_LOGIN_EMAILS && !failures.contains_key(email) {
+            failures.clear();
+        }
+    }
+    failures
+        .entry(email.to_string())
+        .and_modify(|(count, start)| {
+            if now.saturating_sub(*start) >= LOGIN_WINDOW_SECS {
+                *count = 1;
+                *start = now;
+            } else {
+                *count = count.saturating_add(1);
+            }
+        })
+        .or_insert((1, now));
+}
+
 async fn login(
     State(state): State<AppState>,
     Json(input): Json<LoginInput>,
 ) -> ApiResult<Json<LoginOut>> {
     let email = input.email.trim().to_lowercase();
+    let now_u64 = epoch_seconds();
+    {
+        let mut failures = state.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, start)) = failures.get(&email).copied() {
+            if now_u64.saturating_sub(start) >= LOGIN_WINDOW_SECS {
+                failures.remove(&email);
+            } else if count >= MAX_LOGIN_FAILURES {
+                return Err(err_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Terlalu banyak percobaan login gagal. Coba lagi beberapa menit.",
+                    vec![],
+                ));
+            }
+        }
+    }
     let denied = || {
         err_response(
             StatusCode::UNAUTHORIZED,
@@ -179,23 +222,37 @@ async fn login(
             vec![],
         )
     };
-    let (user, hash): (UserOut, String) = {
+    let row_res = {
         let conn = state.db.lock();
         conn.query_row(
             "SELECT id, name, email, role, active, created_at, password_hash FROM users WHERE email = ?1 AND active = 1",
             params![email],
             |row| Ok((user_from_row(row)?, row.get::<_, String>("password_hash")?)),
         )
-        .map_err(|_| denied())?
+    };
+    let (user, hash) = match row_res {
+        Ok(pair) => pair,
+        Err(_) => {
+            record_login_failure(&state, &email, now_u64);
+            return Err(denied());
+        }
     };
     if !verify_password(&input.password, &hash) {
+        record_login_failure(&state, &email, now_u64);
         return Err(denied());
     }
+    state
+        .login_failures
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&email);
     let token = new_session_token();
-    let now = epoch_seconds() as i64;
+    let now = now_u64 as i64;
     let expires_at = now + crate::auth::SESSION_TTL_SECS as i64;
     {
         let conn = state.db.lock();
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
+            .map_err(db_err)?;
         conn.execute(
             "INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![token, user.id, expires_at, now],
@@ -210,7 +267,7 @@ async fn login(
 }
 
 async fn logout(
-    auth: AuthUser,
+    auth: LearnerAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -957,15 +1014,6 @@ fn upload_dir(state: &AppState) -> String {
     state.upload_dir.clone()
 }
 
-fn sanitize_filename(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    base.chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 /// POST /api/admin/files — multipart upload, one `file` field plus optional
 /// text fields `visibility` (umum|keuangan), `entity_type`, `entity_id`.
 /// Returns the stored file metadata; other endpoints reference `file_id`.
@@ -984,7 +1032,7 @@ async fn upload_file(
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
-                let original = sanitize_filename(field.file_name().unwrap_or("file"));
+                let original = sanitize_upload_name(field.file_name().unwrap_or("file"));
                 let mime = field.content_type().map(str::to_string).unwrap_or_default();
                 let bytes = field.bytes().await.map_err(|_| {
                     err_response(StatusCode::BAD_REQUEST, "Failed to read uploaded file.", vec![])
@@ -1068,20 +1116,31 @@ async fn upload_file(
         err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to store uploaded file.", vec![])
     })?;
     let now = epoch_seconds() as i64;
-    let file = {
-        let conn = state.db.lock();
-        conn.execute(
+    let file_res: ApiResult<FileOut> = (|| {
+        let mut conn = state.db.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
             "INSERT INTO files (original_name, stored_name, size_bytes, mime, visibility, entity_type, entity_id, uploaded_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![original, stored_name, bytes.len() as i64, mime, visibility, entity_type, entity_id, auth.id, now],
         )
         .map_err(db_err)?;
-        let id = conn.last_insert_rowid();
-        conn.query_row(
-            "SELECT id, original_name, stored_name, size_bytes, mime, visibility, entity_type, entity_id, uploaded_by, created_at FROM files WHERE id = ?1",
-            params![id],
-            file_from_row,
-        )
-        .map_err(db_err)?
+        let id = tx.last_insert_rowid();
+        let row = tx
+            .query_row(
+                "SELECT id, original_name, stored_name, size_bytes, mime, visibility, entity_type, entity_id, uploaded_by, created_at FROM files WHERE id = ?1",
+                params![id],
+                file_from_row,
+            )
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(row)
+    })();
+    let file = match file_res {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
     };
     state.db.audit(Some(auth.id), "file.upload", "file", file.id, &format!("{} ({} bytes)", file.original_name, file.size_bytes));
     Ok((StatusCode::CREATED, Json(file)))
@@ -1456,5 +1515,173 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(body["fields"].as_array().unwrap().contains(&Value::from("tanggal")));
+    }
+
+    #[tokio::test]
+    async fn upload_file_cleans_disk_on_db_error() {
+        let tmp = std::env::temp_dir().join(format!("risti-admin-upload-err-{}", epoch_seconds()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        crate::db::seed_admin(&db);
+        let state = AppState::new_with_db(
+            crate::data::build_catalog(),
+            db.clone(),
+            tmp.to_string_lossy().to_string(),
+        );
+        let app = crate::routes::build_router(state, &[]);
+        let token = login_admin(&app).await;
+
+        db.lock()
+            .execute_batch(
+                "CREATE TRIGGER fail_files_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+
+        let boundary = "----RistiAdminErrBoundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.pdf\"\r\nContent-Type: application/pdf\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(b"%PDF-1.4\n");
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let (st, _) = read_json(
+            app.oneshot(
+                Request::post("/api/admin/files")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn pendaftar_can_logout_and_invalidate_session() {
+        let state = test_state();
+        let hash = hash_password("Pendaftar-123!").unwrap();
+        let now = epoch_seconds() as i64;
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "INSERT INTO users (name, email, password_hash, role, active, created_at, updated_at) VALUES (?1, ?2, ?3, 'pendaftar', 1, ?4, ?4)",
+                params!["Peserta Baru", "peserta@risti.local", hash, now],
+            )
+            .unwrap();
+        }
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+        let (st_login, login_body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/admin/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"email":"peserta@risti.local","password":"Pendaftar-123!"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_login, StatusCode::OK);
+        let tok = login_body["token"].as_str().unwrap().to_string();
+
+        let (st_logout, out_body) = read_json(
+            app.clone()
+                .oneshot(authed("POST", "/api/admin/auth/logout", &tok, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_logout, StatusCode::OK);
+        assert_eq!(out_body["ok"], true);
+
+        let (st_after, _) = read_json(
+            app.oneshot(authed("GET", "/api/elearning/me", &tok, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_after, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_throttles_after_ten_failed_attempts_and_resets_on_success() {
+        let state = test_state();
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+
+        // Partial failures followed by valid login must clear the failure counter.
+        for _ in 0..3 {
+            let (st, _) = read_json(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/admin/auth/login")
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"email":"admin@risti.local","password":"wrong"}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let tok = login_admin(&app).await;
+        assert!(!tok.is_empty());
+
+        // Exhaust MAX_LOGIN_FAILURES (10) -> 11th request must return 429 even for valid password.
+        for _ in 0..MAX_LOGIN_FAILURES {
+            let (st, _) = read_json(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/admin/auth/login")
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"email":"admin@risti.local","password":"wrong"}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let (st_throttled, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/admin/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"email":"admin@risti.local","password":"RisTI-Admin-Temp-2026!"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_throttled, StatusCode::TOO_MANY_REQUESTS);
+
+        // Another email stays unblocked.
+        let (st_other, _) = read_json(
+            app.oneshot(
+                Request::post("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"email":"other@risti.local","password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_other, StatusCode::UNAUTHORIZED);
     }
 }

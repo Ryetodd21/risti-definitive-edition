@@ -3,16 +3,18 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowLeft, Award, Download, Search, ShieldCheck } from "lucide-react";
-import type { ElearningSession, SertifikatRecord } from "@/lib/elearning-types";
+import type { SertifikatRecord } from "@/lib/elearning-types";
 import {
+  ElearningApiError,
   fetchAuthorizedBlob,
   getLearnerSertifikat,
-  loadElearningSession,
+  saveElearningSession,
+  useElearningSession,
   verifyPublicSertifikat,
 } from "@/lib/elearning-api";
 
 export default function ElearningSertifikatPage() {
-  const [session] = useState<ElearningSession | null>(() => loadElearningSession());
+  const session = useElearningSession();
   const [sertifikat, setSertifikat] = useState<SertifikatRecord | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [dlError, setDlError] = useState("");
@@ -36,7 +38,15 @@ export default function ElearningSertifikatPage() {
       .then((res) => {
         if (active) setSertifikat(res.sertifikat);
       })
-      .catch(() => {});
+      .catch((cause) => {
+        if (!active) return;
+        if (cause instanceof ElearningApiError && cause.status === 401) {
+          saveElearningSession(null);
+          setDlError("Sesi login Anda berakhir, silakan masuk kembali melalui halaman E-Learning.");
+        } else {
+          setDlError(cause instanceof Error ? cause.message : "Gagal memuat E-Sertifikat.");
+        }
+      });
     return () => {
       active = false;
     };
@@ -57,7 +67,12 @@ export default function ElearningSertifikatPage() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch (cause) {
-      setDlError(cause instanceof Error ? cause.message : "Gagal mengunduh E-Sertifikat.");
+      if (cause instanceof ElearningApiError && cause.status === 401) {
+        saveElearningSession(null);
+        setDlError("Sesi login Anda berakhir, silakan masuk kembali melalui halaman E-Learning.");
+      } else {
+        setDlError(cause instanceof Error ? cause.message : "Gagal mengunduh E-Sertifikat.");
+      }
     } finally {
       setDownloading(false);
     }
@@ -92,6 +107,15 @@ export default function ElearningSertifikatPage() {
           </p>
         </header>
 
+        {dlError && (
+          <div role="alert" className="border-2 border-[var(--saic-vermilion)] bg-[#FEF2F2] p-4 text-xs font-bold text-[var(--saic-vermilion)]">
+            {dlError}{" "}
+            <Link href="/elearning" className="ml-2 underline">
+              Masuk kembali
+            </Link>
+          </div>
+        )}
+
         {session && (
           <section className="border-2 border-black bg-white p-6">
             <h2 className="font-display text-xl font-extrabold uppercase">Sertifikat Anda ({session.user.name})</h2>
@@ -121,7 +145,6 @@ export default function ElearningSertifikatPage() {
                 Admin belum mengunggah E-Sertifikat untuk akun Anda. Selesaikan seluruh materi wajib dan tunggu verifikasi admin.
               </p>
             )}
-            {dlError && <p role="alert" className="mt-3 text-xs font-bold text-[var(--saic-vermilion)]">{dlError}</p>}
           </section>
         )}
 

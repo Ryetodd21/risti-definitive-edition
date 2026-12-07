@@ -22,7 +22,6 @@ import type {
   AdminProofItem,
   AdminSubmissionItem,
   AdminTemplateItem,
-  ElearningSession,
   FormQuestion,
   KelasItem,
   ModeAktivitas,
@@ -49,16 +48,71 @@ import {
   adminPatchTemplate,
   adminResetEnrollment,
   adminUploadSertifikat,
-  loadElearningSession,
+  ElearningApiError,
   loginElearning,
+  logoutElearning,
   saveElearningSession,
+  useElearningSession,
 } from "@/lib/elearning-api";
 import AuthImage from "@/components/elearning/AuthImage";
 
 type StudioTab = "materi" | "templates" | "proofs" | "submissions" | "sertifikat";
+const PAGE_SIZE = 50;
+
+function ListFilterPager({
+  ariaLabel,
+  filterValue,
+  onFilterChange,
+  options,
+  page,
+  onPageChange,
+  itemCount,
+}: {
+  ariaLabel: string;
+  filterValue: string;
+  onFilterChange: (next: string) => void;
+  options: readonly [string, string][];
+  page: number;
+  onPageChange: (next: number) => void;
+  itemCount: number;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+      <select
+        aria-label={ariaLabel}
+        value={filterValue}
+        onChange={(e) => onFilterChange(e.target.value)}
+        className="border border-black bg-white px-2.5 py-1.5"
+      >
+        {options.map(([val, label]) => (
+          <option key={val} value={val}>
+            {label}
+          </option>
+        ))}
+      </select>
+      <button
+        type="button"
+        disabled={page === 0}
+        onClick={() => onPageChange(Math.max(0, page - 1))}
+        className="border border-black bg-white px-2.5 py-1.5 disabled:opacity-40"
+      >
+        Prev
+      </button>
+      <span className="font-mono">Hal {page + 1}</span>
+      <button
+        type="button"
+        disabled={itemCount < PAGE_SIZE}
+        onClick={() => onPageChange(page + 1)}
+        className="border border-black bg-white px-2.5 py-1.5 disabled:opacity-40"
+      >
+        Next
+      </button>
+    </div>
+  );
+}
 
 export default function ElearningStudioPage() {
-  const [session, setSession] = useState<ElearningSession | null>(() => loadElearningSession());
+  const session = useElearningSession();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
@@ -107,6 +161,10 @@ export default function ElearningStudioPage() {
   const [certKode, setCertKode] = useState<string>("");
   const [certCatatan, setCertCatatan] = useState<string>("");
   const [certFile, setCertFile] = useState<File | null>(null);
+  const [proofFilter, setProofFilter] = useState("");
+  const [proofPage, setProofPage] = useState(0);
+  const [subFilter, setSubFilter] = useState("");
+  const [subPage, setSubPage] = useState(0);
 
   useEffect(() => {
     if (!session || session.user.role !== "admin") return;
@@ -115,18 +173,14 @@ export default function ElearningStudioPage() {
       adminListKelas(session.token),
       adminListTemplates(session.token),
       adminListMateri(session.token),
-      adminListProofs(session.token),
-      adminListSubmissions(session.token),
       adminListEnrollments(session.token),
       adminListSertifikat(session.token),
     ])
-      .then(([k, t, m, p, s, e, c]) => {
+      .then(([k, t, m, e, c]) => {
         if (!active) return;
         setKelasList(k);
         setTemplates(t);
         setMateriList(m);
-        setProofs(p);
-        setSubmissions(s);
         setEnrollments(e);
         setSertifikats(c);
         if (k.length > 0 && tJson === "{}") {
@@ -142,7 +196,6 @@ export default function ElearningStudioPage() {
         if (!active) return;
         if (cause?.status === 401) {
           saveElearningSession(null);
-          setSession(null);
         } else {
           setError(cause instanceof Error ? cause.message : "Gagal memuat data studio admin.");
         }
@@ -153,13 +206,60 @@ export default function ElearningStudioPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, tick]);
 
+  useEffect(() => {
+    if (!session || session.user.role !== "admin") return;
+    let active = true;
+    adminListProofs(session.token, {
+      proofStatus: proofFilter,
+      limit: PAGE_SIZE,
+      offset: proofPage * PAGE_SIZE,
+    })
+      .then((p) => {
+        if (active) setProofs(p);
+      })
+      .catch((cause) => {
+        if (!active) return;
+        if (cause?.status === 401) {
+          saveElearningSession(null);
+        } else {
+          setError(cause instanceof Error ? cause.message : "Gagal memuat data bukti like.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [session, tick, proofFilter, proofPage]);
+
+  useEffect(() => {
+    if (!session || session.user.role !== "admin") return;
+    let active = true;
+    adminListSubmissions(session.token, {
+      status: subFilter,
+      limit: PAGE_SIZE,
+      offset: subPage * PAGE_SIZE,
+    })
+      .then((s) => {
+        if (active) setSubmissions(s);
+      })
+      .catch((cause) => {
+        if (!active) return;
+        if (cause?.status === 401) {
+          saveElearningSession(null);
+        } else {
+          setError(cause instanceof Error ? cause.message : "Gagal memuat data submission.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [session, tick, subFilter, subPage]);
+
   async function handleLogin(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setAuthBusy(true);
     setError("");
     try {
-      const next = await loginElearning(email, password);
-      setSession(next);
+      await loginElearning(email, password);
       setPassword("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Login gagal.");
@@ -172,6 +272,18 @@ export default function ElearningStudioPage() {
     setError("");
     setNotice(msg);
     setTick((x) => x + 1);
+  }
+
+  async function runAction(task: () => Promise<unknown>, successMsg: string, fallbackErr: string) {
+    try {
+      await task();
+      refreshAll(successMsg);
+    } catch (cause) {
+      if (cause instanceof ElearningApiError && cause.status === 401) {
+        saveElearningSession(null);
+      }
+      setError(cause instanceof Error ? cause.message : fallbackErr);
+    }
   }
 
   function resetMateriForm() {
@@ -358,9 +470,18 @@ export default function ElearningStudioPage() {
         <div className="mx-auto max-w-lg border-2 border-black bg-white p-8">
           <h1 className="font-display text-2xl font-extrabold uppercase">Akses Ditolak (Admin Only)</h1>
           <p className="mt-2 text-sm text-[var(--saic-slate)]">Studio pengelolaan materi, template, dan penilaian E-Learning hanya untuk peran <strong>admin</strong>.</p>
-          <Link href="/elearning" className="mt-5 inline-block border-2 border-black bg-[var(--saic-yellow)] px-4 py-2 text-xs font-extrabold uppercase">
-            Kembali ke E-Learning Siswa
-          </Link>
+          <div className="mt-5 flex flex-wrap gap-3">
+            <Link href="/elearning" className="inline-block border-2 border-black bg-[var(--saic-yellow)] px-4 py-2 text-xs font-extrabold uppercase">
+              Kembali ke E-Learning Siswa
+            </Link>
+            <button
+              type="button"
+              onClick={() => void logoutElearning(session.token)}
+              className="border-2 border-black bg-white px-4 py-2 text-xs font-extrabold uppercase text-[var(--saic-vermilion)] hover:bg-[#FEF2F2]"
+            >
+              Keluar
+            </button>
+          </div>
         </div>
       </main>
     );
@@ -382,28 +503,37 @@ export default function ElearningStudioPage() {
               Kelola materi video IG/TikTok, pilih mode aktivitas (Hanya Form vs Template + Form), ubah template 4 lab, audit gambar bukti like, nilai desain, dan unggah E-Sertifikat.
             </p>
           </div>
-          <nav className="flex flex-wrap gap-2">
-            {(
-              [
-                ["materi", "Materi Video", Video],
-                ["templates", "Template Lab", Layers],
-                ["proofs", `Bukti Like (${proofs.filter((p) => p.proof_status === "pending").length})`, Heart],
-                ["submissions", `Penilaian (${submissions.filter((s) => s.status === "dikirim").length})`, FileCheck2],
-                ["sertifikat", "E-Sertifikat & Reset", Award],
-              ] as const
-            ).map(([key, label, Icon]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setTab(key)}
-                className={`inline-flex items-center gap-1.5 border-2 border-black px-3 py-2 text-xs font-extrabold uppercase ${
-                  tab === key ? "bg-[var(--saic-yellow)]" : "bg-white hover:bg-[var(--saic-muted)]"
-                }`}
-              >
-                <Icon className="h-4 w-4" /> {label}
-              </button>
-            ))}
-          </nav>
+          <div className="flex flex-wrap items-center gap-2">
+            <nav className="flex flex-wrap gap-2">
+              {(
+                [
+                  ["materi", "Materi Video", Video],
+                  ["templates", "Template Lab", Layers],
+                  ["proofs", `Bukti Like (${proofs.filter((p) => p.proof_status === "pending").length})`, Heart],
+                  ["submissions", `Penilaian (${submissions.filter((s) => s.status === "dikirim").length})`, FileCheck2],
+                  ["sertifikat", "E-Sertifikat & Reset", Award],
+                ] as const
+              ).map(([key, label, Icon]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setTab(key)}
+                  className={`inline-flex items-center gap-1.5 border-2 border-black px-3 py-2 text-xs font-extrabold uppercase ${
+                    tab === key ? "bg-[var(--saic-yellow)]" : "bg-white hover:bg-[var(--saic-muted)]"
+                  }`}
+                >
+                  <Icon className="h-4 w-4" /> {label}
+                </button>
+              ))}
+            </nav>
+            <button
+              type="button"
+              onClick={() => void logoutElearning(session.token)}
+              className="border-2 border-black bg-white px-3 py-2 text-xs font-extrabold uppercase text-[var(--saic-vermilion)] hover:bg-[#FEF2F2]"
+            >
+              Keluar
+            </button>
+          </div>
         </header>
 
         {error && <div role="alert" className="border-2 border-[var(--saic-vermilion)] bg-[#FEF2F2] p-3 text-xs font-bold text-[var(--saic-vermilion)]">{error}</div>}
@@ -547,15 +677,13 @@ export default function ElearningStudioPage() {
                     )}
                     {q.type !== "essay" && (
                       <input
+                        type={q.type === "number" ? "number" : "text"}
+                        step={q.type === "number" ? "any" : undefined}
                         placeholder={q.type === "number" ? "Kunci angka (mis: 32)" : "Kunci jawaban (pisahkan alternatif dengan |)"}
                         value={String(q.answer ?? "")}
                         onChange={(e) =>
                           setMQuestions((prev) =>
-                            prev.map((it, i) =>
-                              i === idx
-                                ? { ...it, answer: q.type === "number" ? Number(e.target.value) : e.target.value }
-                                : it,
-                            ),
+                            prev.map((it, i) => (i === idx ? { ...it, answer: e.target.value } : it)),
                           )
                         }
                         className="w-full border border-black/30 px-2 py-1 font-mono"
@@ -595,7 +723,9 @@ export default function ElearningStudioPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => adminDeleteMateri(session.token, m.id).then(() => refreshAll("Materi dihapus."))}
+                        onClick={() =>
+                          runAction(() => adminDeleteMateri(session.token, m.id), "Materi dihapus.", "Gagal menghapus materi.")
+                        }
                         className="border border-black bg-white p-1.5 text-rose-700 hover:bg-rose-50"
                         title="Hapus"
                       >
@@ -703,7 +833,9 @@ export default function ElearningStudioPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => adminDeleteTemplate(session.token, t.id).then(() => refreshAll("Preset dihapus."))}
+                      onClick={() =>
+                        runAction(() => adminDeleteTemplate(session.token, t.id), "Preset dihapus.", "Gagal menghapus preset.")
+                      }
                       className="border border-black bg-white p-1.5 text-rose-700"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -718,7 +850,26 @@ export default function ElearningStudioPage() {
         {/* TAB 3: AUDIT BUKTI LIKE */}
         {tab === "proofs" && (
           <section className="space-y-4 border-2 border-black bg-white p-5">
-            <h2 className="font-display text-2xl font-extrabold uppercase">Pemeriksaan Manual Screenshot Bukti Like ({proofs.length})</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-2xl font-extrabold uppercase">Pemeriksaan Manual Screenshot Bukti Like ({proofs.length})</h2>
+              <ListFilterPager
+                ariaLabel="Filter status bukti"
+                filterValue={proofFilter}
+                onFilterChange={(v) => {
+                  setProofFilter(v);
+                  setProofPage(0);
+                }}
+                options={[
+                  ["", "Semua Status"],
+                  ["pending", "Pending"],
+                  ["approved", "Approved"],
+                  ["rejected", "Rejected"],
+                ]}
+                page={proofPage}
+                onPageChange={setProofPage}
+                itemCount={proofs.length}
+              />
+            </div>
             <div className="grid gap-4 md:grid-cols-2">
               {proofs.map((p) => (
                 <article key={p.progress_id} className="space-y-3 border-2 border-black bg-[var(--saic-paper)] p-4 text-xs">
@@ -773,7 +924,26 @@ export default function ElearningStudioPage() {
         {/* TAB 4: PENILAIAN SUBMISSION & CEK GAMBAR DESAIN */}
         {tab === "submissions" && (
           <section className="space-y-4 border-2 border-black bg-white p-5">
-            <h2 className="font-display text-2xl font-extrabold uppercase">Penilaian Jawaban & Karya Desain ({submissions.length})</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-2xl font-extrabold uppercase">Penilaian Jawaban & Karya Desain ({submissions.length})</h2>
+              <ListFilterPager
+                ariaLabel="Filter status submission"
+                filterValue={subFilter}
+                onFilterChange={(v) => {
+                  setSubFilter(v);
+                  setSubPage(0);
+                }}
+                options={[
+                  ["", "Semua Status"],
+                  ["dikirim", "Dikirim"],
+                  ["lulus", "Lulus"],
+                  ["revisi", "Revisi"],
+                ]}
+                page={subPage}
+                onPageChange={setSubPage}
+                itemCount={submissions.length}
+              />
+            </div>
             <div className="space-y-4">
               {submissions.map((s) => {
                 const draft = gradeDrafts[s.id] || {
@@ -926,7 +1096,13 @@ export default function ElearningStudioPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => adminResetEnrollment(session.token, enr.user_id).then(() => refreshAll("Kunci kelas peserta di-reset."))}
+                      onClick={() =>
+                        runAction(
+                          () => adminResetEnrollment(session.token, enr.user_id),
+                          "Kunci kelas peserta di-reset.",
+                          "Gagal me-reset kelas peserta.",
+                        )
+                      }
                       className="inline-flex items-center gap-1 border border-black bg-white px-2.5 py-1.5 font-bold hover:bg-rose-50"
                     >
                       <RotateCcw className="h-3 w-3" /> Reset Kelas
@@ -945,7 +1121,9 @@ export default function ElearningStudioPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => adminDeleteSertifikat(session.token, c.id).then(() => refreshAll("Sertifikat dihapus."))}
+                      onClick={() =>
+                        runAction(() => adminDeleteSertifikat(session.token, c.id), "Sertifikat dihapus.", "Gagal menghapus sertifikat.")
+                      }
                       className="border border-black bg-white p-1.5 text-rose-700"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, ExternalLink, Heart, Lock, ShieldAlert, Upload } from "lucide-react";
 import type { ProgressRecord, VideoPlatform } from "@/lib/elearning-types";
 import { unlockMateriWithProof } from "@/lib/elearning-api";
@@ -43,6 +43,12 @@ export default function VideoGatePanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [showEmbed, setShowEmbed] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!previewLocal) return;
+    return () => URL.revokeObjectURL(previewLocal);
+  }, [previewLocal]);
 
   const embedUrl = extractEmbedUrl(platform, videoUrl);
   const platformName = platform === "instagram" ? "Instagram" : "TikTok";
@@ -60,6 +66,9 @@ export default function VideoGatePanel({
     try {
       const updated = await unlockMateriWithProof(token, materiId, file, socialUsername);
       onUnlocked(updated);
+      setFile(null);
+      setPreviewLocal("");
+      if (fileInputRef.current) fileInputRef.current.value = "";
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Gagal mengunggah bukti like.");
     } finally {
@@ -181,12 +190,12 @@ export default function VideoGatePanel({
           <label className="grid gap-1 text-xs font-bold uppercase">
             Screenshot Bukti Like (PNG / JPG, maks 2 MB)
             <input
+              ref={fileInputRef}
               type="file"
               accept="image/png,image/jpeg,image/jpg"
               onChange={(e) => {
                 const picked = e.target.files?.[0] || null;
                 setFile(picked);
-                if (previewLocal) URL.revokeObjectURL(previewLocal);
                 setPreviewLocal(picked ? URL.createObjectURL(picked) : "");
               }}
               className="border border-black/30 bg-white p-2 text-xs font-normal"

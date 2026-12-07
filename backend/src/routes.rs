@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -30,6 +31,8 @@ pub struct AppState {
     pub db: Db,
     /// Directory for uploaded files, relative to the backend working dir.
     pub upload_dir: String,
+    // shortcut: single-process in-memory fixed-window login throttle per email (max 10/5m); use shared store + IP limiter if scaled across processes
+    pub login_failures: Arc<Mutex<HashMap<String, (u32, u64)>>>,
 }
 
 impl AppState {
@@ -45,6 +48,7 @@ impl AppState {
             catalog: Arc::new(catalog),
             db,
             upload_dir: "data/uploads".to_string(),
+            login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -53,6 +57,7 @@ impl AppState {
             catalog: Arc::new(catalog),
             db,
             upload_dir,
+            login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -203,11 +208,29 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
     }
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        service: "risti-definitive-edition-api",
-    })
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let ok = {
+        let conn = state.db.lock();
+        conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .is_ok_and(|v| v == 1)
+    };
+    if ok {
+        (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ok",
+                service: "risti-definitive-edition-api",
+            }),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                status: "degraded",
+                service: "risti-definitive-edition-api",
+            }),
+        )
+    }
 }
 
 async fn get_alerts(State(state): State<AppState>) -> Json<Vec<AlertItem>> {
@@ -679,6 +702,16 @@ mod tests {
         assert!(shell.get("primary_nav").is_some());
         assert!(shell.get("footer_columns").is_some());
         assert!(shell.get("hero").is_none());
+        assert!(shell["utility_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["href"] == "/elearning"));
+        assert!(shell["primary_nav"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["href"] == "/elearning"));
 
         let (st_ev, evs) = read_json(
             app.clone()

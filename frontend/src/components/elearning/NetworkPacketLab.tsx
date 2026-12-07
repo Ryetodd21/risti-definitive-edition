@@ -15,6 +15,7 @@ import {
   Wifi,
 } from "lucide-react";
 import type { NetworkLink, NetworkNode, NetworkTemplateConfig } from "@/lib/elearning-types";
+import { findPath } from "@/lib/elearning-lab-helpers";
 
 type ToolMode = "select" | "cable" | "pdu" | "delete";
 
@@ -33,85 +34,6 @@ const DEVICE_LABELS: Record<NetworkNode["type"], string> = {
   ap: "Access Point",
 };
 
-function parseIpv4(ip: string): number | null {
-  const parts = ip.trim().split(".");
-  if (parts.length !== 4) return null;
-  let acc = 0;
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) return null;
-    const n = Number(part);
-    if (n < 0 || n > 255) return null;
-    acc = ((acc << 8) | n) >>> 0;
-  }
-  return acc;
-}
-
-function sameSubnet(aIp: string, aMask: string, bIp: string, bMask: string): boolean {
-  const a = parseIpv4(aIp);
-  const ma = parseIpv4(aMask);
-  const b = parseIpv4(bIp);
-  const mb = parseIpv4(bMask);
-  if (a === null || ma === null || b === null || mb === null) return false;
-  return ma !== 0 && ma === mb && (a & ma) === (b & mb);
-}
-
-function findPath(
-  fromId: string,
-  toId: string,
-  nodes: NetworkNode[],
-  links: NetworkLink[],
-): { ok: boolean; path: string[]; reason: string } {
-  const src = nodes.find((n) => n.id === fromId);
-  const dst = nodes.find((n) => n.id === toId);
-  if (!src || !dst) return { ok: false, path: [], reason: "Perangkat asal/tujuan tidak ditemukan." };
-  if (parseIpv4(src.ip) === null || parseIpv4(dst.ip) === null) {
-    return { ok: false, path: [], reason: "IPv4 perangkat asal atau tujuan belum diisi valid." };
-  }
-
-  const adj = new Map<string, string[]>();
-  for (const link of links) {
-    adj.set(link.from, [...(adj.get(link.from) || []), link.to]);
-    adj.set(link.to, [...(adj.get(link.to) || []), link.from]);
-  }
-
-  const visited = new Set<string>([fromId]);
-  const parent = new Map<string, string>();
-  const queue = [fromId];
-  let reached = false;
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    if (cur === toId) {
-      reached = true;
-      break;
-    }
-    for (const nxt of adj.get(cur) || []) {
-      if (!visited.has(nxt)) {
-        visited.add(nxt);
-        parent.set(nxt, cur);
-        queue.push(nxt);
-      }
-    }
-  }
-  if (!reached) {
-    return { ok: false, path: [], reason: "Destination host unreachable (kabel belum terhubung)." };
-  }
-
-  const path: string[] = [];
-  let trace: string | undefined = toId;
-  while (trace) {
-    path.unshift(trace);
-    trace = parent.get(trace);
-  }
-  const passesRouter = path.some((id) => nodes.find((n) => n.id === id)?.type === "router");
-  if (sameSubnet(src.ip, src.mask, dst.ip, dst.mask)) {
-    return { ok: true, path, reason: "Reply from target (same subnet, 1ms)." };
-  }
-  if (passesRouter && parseIpv4(src.gateway) !== null && parseIpv4(dst.gateway) !== null) {
-    return { ok: true, path, reason: "Reply from target (routed via gateway, 3ms)." };
-  }
-  return { ok: false, path, reason: "Request timed out (subnet berbeda tanpa gateway/router)." };
-}
-
 function DeviceGlyph({ type }: { type: NetworkNode["type"] }) {
   if (type === "router") return <RouterIcon className="h-5 w-5" />;
   if (type === "switch") return <Network className="h-5 w-5" />;
@@ -124,6 +46,10 @@ function nextFreeId(prefix: string, usedIds: string[]): string {
   let n = usedIds.length + 1;
   while (usedIds.includes(`${prefix}-${n}`)) n += 1;
   return `${prefix}-${n}`;
+}
+
+function isSameLink(link: NetworkLink, a: string, b: string): boolean {
+  return (link.from === a && link.to === b) || (link.from === b && link.to === a);
 }
 
 export default function NetworkPacketLab({
@@ -205,14 +131,11 @@ export default function NetworkPacketLab({
         setPendingSourceId(null);
         return;
       }
-      const exists = links.some(
-        (l) =>
-          (l.from === pendingSourceId && l.to === node.id) ||
-          (l.from === node.id && l.to === pendingSourceId),
-      );
-      if (!exists) {
-        emit(nodes, [...links, { from: pendingSourceId, to: node.id, cable: cableType }]);
-      }
+      const hasLink = links.some((l) => isSameLink(l, pendingSourceId, node.id));
+      const nextLinks = hasLink
+        ? links.map((l) => (isSameLink(l, pendingSourceId, node.id) ? { ...l, cable: cableType } : l))
+        : [...links, { from: pendingSourceId, to: node.id, cable: cableType }];
+      emit(nodes, nextLinks);
       setPendingSourceId(null);
       return;
     }
@@ -296,12 +219,14 @@ export default function NetworkPacketLab({
         out.push(`${n.label.padEnd(14)} ${(n.ip || "-").padEnd(16)} mask=${n.mask || "-"} gw=${n.gateway || "-"}`);
       }
     } else if (cmd === "ping" || cmd === "traceroute") {
-      const targetArg = (parts[1] || "").toLowerCase();
-      if (!selectedNode) {
+      const targetArg = (parts[1] || "").trim().toLowerCase();
+      if (!targetArg) {
+        out.push(`Usage: ${cmd} <ip/label>`);
+      } else if (!selectedNode) {
         out.push("Pilih perangkat asal pada kanvas.");
       } else {
         const target = nodes.find(
-          (n) => n.ip.toLowerCase() === targetArg || n.label.toLowerCase() === targetArg,
+          (n) => (n.ip.trim() !== "" && n.ip.trim().toLowerCase() === targetArg) || n.label.trim().toLowerCase() === targetArg,
         );
         if (!target) {
           out.push(`Host '${parts[1] || ""}' tidak ditemukan di topologi.`);
@@ -421,18 +346,20 @@ export default function NetworkPacketLab({
       <div className="grid lg:grid-cols-[1fr_340px]">
         <div className="flex flex-col">
           {/* Technical Grid Canvas */}
-          <div
-            ref={canvasRef}
-            onPointerMove={handleCanvasPointerMove}
-            onPointerUp={() => setDraggingId(null)}
-            onPointerLeave={() => setDraggingId(null)}
-            className="relative h-[430px] w-full select-none overflow-hidden bg-[#F8FAFC]"
-            style={{
-              backgroundImage:
-                "linear-gradient(to right, rgba(148,163,184,0.2) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.2) 1px, transparent 1px)",
-              backgroundSize: "24px 24px",
-            }}
-          >
+          <div className="w-full overflow-x-auto bg-[#F8FAFC]">
+            <div
+              ref={canvasRef}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={() => setDraggingId(null)}
+              onPointerCancel={() => setDraggingId(null)}
+              onPointerLeave={() => setDraggingId(null)}
+              className="relative h-[430px] min-w-[680px] w-full select-none bg-[#F8FAFC]"
+              style={{
+                backgroundImage:
+                  "linear-gradient(to right, rgba(148,163,184,0.2) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.2) 1px, transparent 1px)",
+                backgroundSize: "24px 24px",
+              }}
+            >
             <svg className="pointer-events-none absolute inset-0 h-full w-full">
               {links.map((l, idx) => {
                 const a = nodes.find((n) => n.id === l.from);
@@ -441,7 +368,18 @@ export default function NetworkPacketLab({
                 const mx = (a.x + b.x) / 2;
                 const my = (a.y + b.y) / 2;
                 return (
-                  <g key={`${l.from}-${l.to}-${idx}`}>
+                  <g
+                    key={`${l.from}-${l.to}-${idx}`}
+                    onClick={
+                      tool === "delete"
+                        ? () => emit(nodes, links.filter((_, i) => i !== idx))
+                        : undefined
+                    }
+                    className={tool === "delete" ? "pointer-events-auto cursor-pointer" : undefined}
+                  >
+                    {tool === "delete" && (
+                      <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="transparent" strokeWidth={14} />
+                    )}
                     <line
                       x1={a.x}
                       y1={a.y}
@@ -451,8 +389,23 @@ export default function NetworkPacketLab({
                       strokeWidth={2.5}
                       strokeDasharray={l.cable === "crossover" ? "6 4" : undefined}
                     />
-                    <rect x={mx - 22} y={my - 9} width={44} height={16} rx={3} fill="#FFFFFF" stroke="#CBD5E1" />
-                    <text x={mx} y={my + 2} textAnchor="middle" fontSize="9" fill="#334155" fontWeight="bold">
+                    <rect
+                      x={mx - 22}
+                      y={my - 9}
+                      width={44}
+                      height={16}
+                      rx={3}
+                      fill="#FFFFFF"
+                      stroke={tool === "delete" ? "#EF4444" : "#CBD5E1"}
+                    />
+                    <text
+                      x={mx}
+                      y={my + 2}
+                      textAnchor="middle"
+                      fontSize="9"
+                      fill={tool === "delete" ? "#B91C1C" : "#334155"}
+                      fontWeight="bold"
+                    >
                       {l.cable}
                     </text>
                   </g>
@@ -466,12 +419,15 @@ export default function NetworkPacketLab({
               return (
                 <div
                   key={node.id}
-                  onPointerDown={() => {
-                    if (tool === "select") setDraggingId(node.id);
+                  onPointerDown={(e) => {
+                    if (tool === "select") {
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      setDraggingId(node.id);
+                    }
                   }}
                   onClick={() => handleNodeClick(node)}
                   style={{ left: node.x, top: node.y }}
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 cursor-pointer rounded-md border-2 bg-white px-2.5 py-2 text-center shadow transition ${
+                  className={`touch-none absolute -translate-x-1/2 -translate-y-1/2 cursor-pointer rounded-md border-2 bg-white px-2.5 py-2 text-center shadow transition ${
                     isSource
                       ? "border-amber-500 ring-2 ring-amber-300"
                       : isSelected
@@ -498,6 +454,7 @@ export default function NetworkPacketLab({
                 PDU
               </div>
             )}
+            </div>
           </div>
 
           {/* Bottom Device Dock */}

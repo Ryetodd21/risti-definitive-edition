@@ -729,6 +729,7 @@ pub fn build_catalog() -> SiteCatalog {
     let homepage = HomepagePayload {
         alerts: alerts.clone(),
         utility_links: vec![
+            link("E-Learning", "/elearning"),
             link("News & Stories", "/news"),
             link("Calendars", "/events"),
             link("Alumni", "/news/three-alums-named-to-inaugural-global-art-100"),
@@ -830,6 +831,15 @@ pub fn build_catalog() -> SiteCatalog {
                 items: vec![
                     link("Early Studio Summer Institute", "/programs?level=continuing"),
                     link("Workshops & Certificates", "/programs"),
+                ],
+            },
+            NavGroup {
+                title: "E-Learning".to_string(),
+                href: Some("/elearning".to_string()),
+                items: vec![
+                    link("Portal Kelas E-Learning", "/elearning"),
+                    link("Cek E-Sertifikat", "/elearning/sertifikat"),
+                    link("Studio Admin E-Learning", "/elearning/studio"),
                 ],
             },
         ],
@@ -1133,6 +1143,8 @@ pub fn build_catalog() -> SiteCatalog {
                 items: vec![
                     link("Academic Advising", "/programs"),
                     link("Academic Departments", "/programs"),
+                    link("E-Learning Interaktif", "/elearning"),
+                    link("Cek E-Sertifikat", "/elearning/sertifikat"),
                     link("Career Advising", "/#careers"),
                     link("Course & Degree Search", "/programs"),
                     link("Libraries & Special Collections", "/#heritage"),

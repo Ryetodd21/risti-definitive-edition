@@ -4,6 +4,8 @@
 //! - Manajemen pengurus + self-service `/api/admin/pengurus/me` + struktur publik
 //! - Artikel CMS + media publik aman (`/api/media/{id}`) + ringkasan organisasi
 
+use std::collections::HashMap;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -15,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthUser, ROLE_ADMIN, ROLE_ANGGOTA, ROLE_PENDAFTAR, ROLE_SEKUM, ROLES, hash_password, require_roles};
 use crate::common::{
-    ApiResult, Pagination, clean, db_err, epoch_seconds, err_response, is_valid_email, slugify,
-    today_wita, valid_date,
+    ApiResult, Pagination, clean, db_err, deserialize_nullable, epoch_seconds, err_response,
+    is_valid_email, slugify, today_wita, valid_date,
 };
 use crate::routes::AppState;
 
@@ -68,14 +70,6 @@ pub fn admin_organisasi_router() -> Router<AppState> {
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
-fn deserialize_nullable<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Ok(Some(Option::deserialize(de)?))
-}
 
 pub fn media_url(file_id: Option<i64>) -> Option<String> {
     file_id.map(|id| format!("/api/media/{id}"))
@@ -1054,20 +1048,38 @@ async fn public_get_divisi_detail(
 }
 
 fn build_struktur(conn: &Connection, slug: Option<&str>) -> ApiResult<StrukturOrganisasiOut> {
-    let bph_sql = format!("{PENGURUS_PUBLIC_SQL} WHERE p.divisi_id IS NULL ORDER BY j.urutan ASC, j.id ASC, p.id ASC");
     match slug.map(|s| s.trim().to_lowercase()) {
         None => {
-            let mut stmt = conn.prepare(&bph_sql).map_err(db_err)?;
-            let bph = stmt
+            let all_sql = format!("{PENGURUS_PUBLIC_SQL} ORDER BY j.urutan ASC, j.id ASC, p.id ASC");
+            let mut stmt = conn.prepare(&all_sql).map_err(db_err)?;
+            let all_pengurus = stmt
                 .query_map([], pengurus_public_from_row)
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
-            let all_divisi = query_divisi_list(conn, "")?;
+            let mut bph = Vec::new();
+            let mut by_divisi: HashMap<i64, Vec<PengurusPublicOut>> = HashMap::new();
+            for p in all_pengurus {
+                match p.divisi_id {
+                    None => bph.push(p),
+                    Some(did) => by_divisi.entry(did).or_default().push(p),
+                }
+            }
+            let mut d_stmt = conn
+                .prepare(
+                    "SELECT d.id, d.nama_divisi, d.slug, d.kategori, d.deskripsi, d.logo_file_id, 0 AS pengurus_count, d.created_at, d.updated_at
+                     FROM divisi d ORDER BY d.kategori ASC, d.nama_divisi ASC",
+                )
+                .map_err(db_err)?;
+            let all_divisi = d_stmt
+                .query_map([], divisi_from_row)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
             let mut bidangs = Vec::new();
             let mut divisis = Vec::new();
             for d in all_divisi {
-                let anggota = load_pengurus_for_divisi(conn, d.id)?;
+                let anggota = by_divisi.remove(&d.id).unwrap_or_default();
                 let item = DivisiStrukturOut {
                     id: d.id,
                     nama_divisi: d.nama_divisi,
@@ -1092,6 +1104,7 @@ fn build_struktur(conn: &Connection, slug: Option<&str>) -> ApiResult<StrukturOr
             })
         }
         Some(s) if s == "ksb" => {
+            let bph_sql = format!("{PENGURUS_PUBLIC_SQL} WHERE p.divisi_id IS NULL ORDER BY j.urutan ASC, j.id ASC, p.id ASC");
             let mut stmt = conn.prepare(&bph_sql).map_err(db_err)?;
             let bph = stmt
                 .query_map([], pengurus_public_from_row)

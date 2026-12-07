@@ -14,7 +14,12 @@ import {
   Upload,
 } from "lucide-react";
 import type { DesignTemplateConfig, WireframeBlock } from "@/lib/elearning-types";
-import { uploadMateriLampiran } from "@/lib/elearning-api";
+import {
+  ElearningApiError,
+  saveElearningSession,
+  uploadMateriLampiran,
+} from "@/lib/elearning-api";
+import { toDesignEmbedUrl } from "@/lib/elearning-lab-helpers";
 import AuthImage from "./AuthImage";
 
 const BLOCK_DEFAULTS: Record<WireframeBlock["type"], { label: string; w: number; h: number }> = {
@@ -26,21 +31,6 @@ const BLOCK_DEFAULTS: Record<WireframeBlock["type"], { label: string; w: number;
   cta: { label: "Call To Action", w: 220, h: 52 },
   footer: { label: "Footer", w: 380, h: 56 },
 };
-
-function toDesignEmbedUrl(tool: "figma" | "canva", rawUrl: string): string | null {
-  try {
-    const parsed = new URL(rawUrl);
-    if (tool === "figma" && parsed.hostname.includes("figma.com")) {
-      return `https://www.figma.com/embed?embed_host=risti&url=${encodeURIComponent(rawUrl)}`;
-    }
-    if (tool === "canva" && parsed.hostname.includes("canva.com")) {
-      return rawUrl.includes("?embed") ? rawUrl : `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}embed`;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
 
 export default function DesignWorkspaceLab({
   materiId,
@@ -98,6 +88,12 @@ export default function DesignWorkspaceLab({
   const [uploadError, setUploadError] = useState("");
   const [copiedHex, setCopiedHex] = useState("");
   const boardRef = useRef<HTMLDivElement | null>(null);
+  const latestRef = useRef({
+    blocks: starterBlocks,
+    selectedTool: defaultTool,
+    designUrl: initialDesignUrl || "",
+    lampiranFileId: initialLampiranId ?? null,
+  });
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) || null;
   const templateUrl =
@@ -106,11 +102,17 @@ export default function DesignWorkspaceLab({
   const studentEmbed = designUrl ? toDesignEmbedUrl(selectedTool, designUrl) : null;
 
   function emit(
-    nextBlocks = blocks,
-    nextTool = selectedTool,
-    nextUrl = designUrl,
-    nextLampiran = lampiranFileId,
+    nextBlocks = latestRef.current.blocks,
+    nextTool = latestRef.current.selectedTool,
+    nextUrl = latestRef.current.designUrl,
+    nextLampiran = latestRef.current.lampiranFileId,
   ) {
+    latestRef.current = {
+      blocks: nextBlocks,
+      selectedTool: nextTool,
+      designUrl: nextUrl,
+      lampiranFileId: nextLampiran,
+    };
     setBlocks(nextBlocks);
     setSelectedTool(nextTool);
     setDesignUrl(nextUrl);
@@ -124,26 +126,29 @@ export default function DesignWorkspaceLab({
   }
 
   function addBlock(type: WireframeBlock["type"]) {
+    const curBlocks = latestRef.current.blocks;
     const def = BLOCK_DEFAULTS[type];
-    const used = blocks.map((b) => b.id);
+    const used = curBlocks.map((b) => b.id);
     let n = used.length + 1;
     while (used.includes(`wf-${n}`)) n += 1;
     const id = `wf-${n}`;
+    const w = Math.min(def.w, Math.max(40, canvasW - 20));
+    const h = Math.min(def.h, Math.max(24, canvasH - 20));
     const nextBlock: WireframeBlock = {
       id,
       type,
       label: def.label,
-      x: 20,
-      y: Math.min(canvasH - def.h - 10, 20 + blocks.length * 36),
-      w: def.w,
-      h: def.h,
+      x: Math.min(20, Math.max(0, canvasW - w)),
+      y: Math.max(0, Math.min(canvasH - h - 10, 20 + curBlocks.length * 36)),
+      w,
+      h,
     };
     setSelectedBlockId(id);
-    emit([...blocks, nextBlock]);
+    emit([...curBlocks, nextBlock]);
   }
 
   function updateBlock(id: string, patch: Partial<WireframeBlock>) {
-    emit(blocks.map((b) => (b.id === id ? { ...b, ...patch } : b)));
+    emit(latestRef.current.blocks.map((b) => (b.id === id ? { ...b, ...patch } : b)));
   }
 
   function handleBoardMove(event: React.PointerEvent<HTMLDivElement>) {
@@ -157,17 +162,23 @@ export default function DesignWorkspaceLab({
   }
 
   async function handleExportUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const picked = e.target.files?.[0];
+    const inputEl = e.currentTarget;
+    const picked = inputEl.files?.[0];
     if (!picked) return;
     setUploading(true);
     setUploadError("");
     try {
       const res = await uploadMateriLampiran(token, materiId, picked);
-      emit(blocks, selectedTool, designUrl, res.file_id);
+      const cur = latestRef.current;
+      emit(cur.blocks, cur.selectedTool, cur.designUrl, res.file_id);
     } catch (cause) {
+      if (cause instanceof ElearningApiError && cause.status === 401) {
+        saveElearningSession(null);
+      }
       setUploadError(cause instanceof Error ? cause.message : "Gagal mengunggah gambar desain.");
     } finally {
       setUploading(false);
+      inputEl.value = "";
     }
   }
 
@@ -289,6 +300,7 @@ export default function DesignWorkspaceLab({
               ref={boardRef}
               onPointerMove={handleBoardMove}
               onPointerUp={() => setDraggingId(null)}
+              onPointerCancel={() => setDraggingId(null)}
               onPointerLeave={() => setDraggingId(null)}
               style={{ width: canvasW, height: canvasH }}
               className="relative shrink-0 select-none border border-zinc-300 bg-white shadow-md"
@@ -298,12 +310,13 @@ export default function DesignWorkspaceLab({
                 return (
                   <div
                     key={b.id}
-                    onPointerDown={() => {
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
                       setSelectedBlockId(b.id);
                       setDraggingId(b.id);
                     }}
                     style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
-                    className={`absolute flex cursor-move flex-col items-center justify-center border-2 border-dashed bg-zinc-50/90 p-2 text-center transition-colors ${
+                    className={`touch-none absolute flex cursor-move flex-col items-center justify-center border-2 border-dashed bg-zinc-50/90 p-2 text-center transition-colors ${
                       active ? "border-[#0D99FF] bg-sky-50/80 ring-2 ring-[#0D99FF]/30" : "border-zinc-400 hover:border-zinc-700"
                     }`}
                   >
