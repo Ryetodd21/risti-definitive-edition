@@ -4,6 +4,9 @@ mod bendum;
 mod common;
 mod data;
 mod db;
+mod elearning;
+mod oprec;
+mod organisasi;
 mod routes;
 mod sekum;
 mod spj_pdf;
@@ -35,6 +38,7 @@ async fn main() {
     let db_path = env::var("DATABASE_PATH").unwrap_or_else(|_| "data/risti.db".to_string());
     let db = Db::open(&db_path).expect("failed to open SQLite database");
     db.migrate().expect("failed to run database migrations");
+    crate::elearning::seed_elearning_kelas(&db);
 
     let upload_dir = env::var("UPLOAD_DIR").unwrap_or_else(|_| "data/uploads".to_string());
     std::fs::create_dir_all(&upload_dir).expect("failed to create upload directory");

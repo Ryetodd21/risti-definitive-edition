@@ -18,6 +18,7 @@ pub const ROLE_SEKUM: &str = "sekum";
 pub const ROLE_BENDUM: &str = "bendum";
 pub const ROLE_KETUA: &str = "ketua";
 pub const ROLE_ANGGOTA: &str = "anggota";
+pub const ROLE_PENDAFTAR: &str = "pendaftar";
 
 pub const ROLES: [&str; 5] = [ROLE_ADMIN, ROLE_SEKUM, ROLE_BENDUM, ROLE_KETUA, ROLE_ANGGOTA];
 
@@ -70,6 +71,48 @@ impl AuthUser {
     pub fn can_access_rab(&self) -> bool {
         matches!(self.role.as_str(), ROLE_ADMIN | ROLE_BENDUM | ROLE_KETUA)
     }
+
+    /// Org administration (pengurus, artikel, pendaftar, public media) is
+    /// managed by admin and sekum.
+    pub fn can_manage_org(&self) -> bool {
+        matches!(self.role.as_str(), ROLE_ADMIN | ROLE_SEKUM)
+    }
+}
+
+/// Shared Bearer session lookup against `sessions` + active `users`.
+async fn authenticate_bearer(
+    parts: &Parts,
+    state: &AppState,
+) -> ApiResult<(i64, String, String, String)> {
+    let token = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let Some(token) = token else {
+        return Err(err_response(
+            StatusCode::UNAUTHORIZED,
+            "Missing or invalid Authorization header. Log in and send 'Authorization: Bearer <token>'.",
+            vec![],
+        ));
+    };
+    let now = epoch_seconds() as i64;
+    let row = {
+        let conn = state.db.lock();
+        conn.query_row(
+            "SELECT u.id, u.name, u.email, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
+            params![token, now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+    };
+    row.map_err(|_| {
+        err_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or expired session token.",
+            vec![],
+        )
+    })
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -79,43 +122,84 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let token = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
         let state = state.clone();
         async move {
-            let Some(token) = token else {
+            let (id, name, email, role) = authenticate_bearer(parts, &state).await?;
+            if role == ROLE_PENDAFTAR {
                 return Err(err_response(
-                    StatusCode::UNAUTHORIZED,
-                    "Missing or invalid Authorization header. Log in and send 'Authorization: Bearer <token>'.",
+                    StatusCode::FORBIDDEN,
+                    "Akun pendaftar tidak memiliki akses ke endpoint internal admin.",
                     vec![],
                 ));
-            };
-            let now = epoch_seconds() as i64;
-            let row = {
-                let conn = state.db.lock();
-                conn.query_row(
-                    "SELECT u.id, u.name, u.email, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
-                    params![token, now],
-                    |r| {
-                        Ok(AuthUser {
-                            id: r.get(0)?,
-                            name: r.get(1)?,
-                            email: r.get(2)?,
-                            role: r.get(3)?,
-                        })
-                    },
-                )
-            };
-            row.map_err(|_| {
-                err_response(
-                    StatusCode::UNAUTHORIZED,
-                    "Invalid or expired session token.",
+            }
+            Ok(AuthUser {
+                id,
+                name,
+                email,
+                role,
+            })
+        }
+    }
+}
+
+/// Extractor for `/api/pendaftar/*` portal routes; strictly requires `role == "pendaftar"`.
+#[derive(Debug, Clone)]
+pub struct PendaftarAuth {
+    pub id: i64,
+    #[allow(dead_code)]
+    pub name: String,
+    #[allow(dead_code)]
+    pub email: String,
+}
+
+impl FromRequestParts<AppState> for PendaftarAuth {
+    type Rejection = (StatusCode, axum::Json<crate::common::ApiError>);
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let state = state.clone();
+        async move {
+            let (id, name, email, role) = authenticate_bearer(parts, &state).await?;
+            if role != ROLE_PENDAFTAR {
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "Endpoint ini hanya dapat diakses oleh akun pendaftar.",
                     vec![],
-                )
+                ));
+            }
+            Ok(PendaftarAuth { id, name, email })
+        }
+    }
+}
+
+/// Extractor for `/api/elearning/*` student routes; accepts any active logged-in
+/// user (`pendaftar`, `anggota`, or internal roles).
+#[derive(Debug, Clone)]
+pub struct LearnerAuth {
+    pub id: i64,
+    pub name: String,
+    #[allow(dead_code)]
+    pub email: String,
+    pub role: String,
+}
+
+impl FromRequestParts<AppState> for LearnerAuth {
+    type Rejection = (StatusCode, axum::Json<crate::common::ApiError>);
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let state = state.clone();
+        async move {
+            let (id, name, email, role) = authenticate_bearer(parts, &state).await?;
+            Ok(LearnerAuth {
+                id,
+                name,
+                email,
+                role,
             })
         }
     }

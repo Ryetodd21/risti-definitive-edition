@@ -33,8 +33,13 @@ Platform web akademik dan editorial yang dibangun dengan **Next.js (App Router, 
 
 ## Arsitektur & Skala yang Diasumsikan
 
-- **Backend (`backend/`)**: Satu proses server HTTP Axum 0.8 yang menyajikan katalog JSON yang tidak berubah (immutable) dan inquiry penerimaan yang disimpan di SQLite (penyimpanan terbatas, `MAX_INQUIRIES = 500`, `DefaultBodyLimit = 64 KiB`). Sistem admin (Sekum & Bendum) tersimpan di SQLite (`backend/data/risti.db`, dibuat otomatis saat pertama jalan) dengan password yang di-hash bcrypt dan token Bearer. Beban yang diasumsikan: trafik showcase publik & inquiry penerimaan dalam jumlah sedang, satu instance.
-- **Frontend (`frontend/`)**: Next.js 16 App Router SSR (`force-dynamic`) yang mengambil endpoint backend lewat `API_INTERNAL_URL` (default `http://127.0.0.1:8080`) dan meneruskan request `/api/*` dari browser lewat rewrite di `next.config.ts`.
+- **Backend (`backend/`)**: Satu proses server HTTP Axum 0.8 yang menyajikan katalog JSON publik plus sistem SQLite WAL Schema v4 (`backend/data/risti.db`, migrasi otomatis `v1` → `v4`, `UPLOAD_DIR=data/uploads`). Inquiry tersimpan persisten di SQLite (`MAX_INQUIRIES = 500`, `429` saat penuh); auth memakai hash bcrypt dan token Bearer (`rt_…`, 30 hari) dengan tiga ekstraktor peran: `AuthUser` (peran internal, menolak `pendaftar` `403`), `PendaftarAuth` (portal pendaftar), dan `LearnerAuth` (semua akun aktif pada E-Learning). Limit body: `64 KiB` (publik), `3 MiB` (`/api/pendaftar/*` & `/api/elearning/*`), `10 MiB` (`/api/admin/*`).
+- **Frontend (`frontend/`)**: Next.js 16.5 App Router SSR (`force-dynamic`) yang mengambil endpoint backend lewat `API_INTERNAL_URL` (default `http://127.0.0.1:8080`) dan meneruskan request `/api/*` dari browser lewat rewrite di `next.config.ts`. Halaman yang tersedia saat ini meliputi katalog editorial publik (`/` 14 blok, `/programs`, `/events`, `/news`), console uji endpoint `/admin` untuk Sekum & Bendum, serta modul lengkap **E-Learning Interaktif** (`/elearning`, `/elearning/materi/[id]`, `/elearning/sertifikat`, `/elearning/studio`).
+
+## Asal-Usul Lain (Organisasi, Open Recruitment & E-Learning)
+
+- Fitur Organisasi & Open Recruitment (`organisasi.rs`, `oprec.rs`) dipindahkan fungsionalitasnya secara bersih dari `/home/terio-op/Risti-website` ke arsitektur Rust + SQLite Schema v3 (API backend telah aktif; halaman frontend publik/portal organisasi masih direncanakan di [`plan.md`](plan.md)).
+- Modul E-Learning Interaktif (`elearning.rs`, Schema v4 + `frontend/src/app/elearning/*`) dibangun tanpa dependensi tambahan menggunakan CSS/SVG/Canvas murni dan ikon `lucide-react`.
 
 ## Setup dari Nol
 
@@ -136,8 +141,10 @@ curl -X POST http://127.0.0.1:8080/api/admin/auth/change-password \
   -d '{"current_password":"RisTI-Admin-Temp-2026!","new_password":"ganti-dengan-password-kuat"}'
 ```
 
-Setelah itu, buat akun sekum/bendum/ketua/anggota dengan
-`POST /api/admin/auth/register` (hanya admin). Lihat
+Setelah itu, buat akun `sekum`/`bendum`/`ketua`/`anggota` dengan
+`POST /api/admin/auth/register` (hanya `admin`). Akun `pendaftar` mendaftar
+mandiri lewat `POST /api/pendaftaran` saat jendela oprec buka, dan akun
+aktif mana pun dapat masuk ke portal E-Learning di `/elearning`. Lihat
 [`backend/IMPLEMENTATION.md`](backend/IMPLEMENTATION.md) untuk matriks peran
 dan daftar endpoint lengkap.
 
@@ -169,7 +176,21 @@ Buka `http://127.0.0.1:3005/`.
 - `GET /api/news?category=&q=` dan `GET /api/news/{slug}` — Arsip & detail berita
 - `GET /api/search?q=` — Pencarian live lintas katalog (`400` jika `q` melebihi 120 karakter)
 - `POST /api/inquiries` — Pengiriman inquiry/prospektus yang tervalidasi, disimpan di SQLite (`201 Created`, `400 Bad Request` jika field tidak valid, `429` saat penyimpanan 500 record penuh). Admin bisa melihatnya di `GET /api/admin/inquiries`.
-- `GET /api/absen/{token}` dan `POST /api/absen/{token}` — Absen mandiri publik lewat link QR/token (tanpa login). Lihat bagian API Admin di bawah.
+- `GET /api/absen/{token}` dan `POST /api/absen/{token}` — Absen mandiri publik lewat link QR/token (tanpa login).
+- `GET /api/media/{id}`, `GET /api/organisasi/profil`, `GET /api/organisasi/divisi*`, `GET /api/organisasi/struktur*`, `GET /api/artikel*`, `GET /api/pendaftaran/status`, `POST /api/pendaftaran` — Endpoint publik Organisasi & Open Recruitment (Schema v3).
+- `GET /api/elearning/kelas` dan `GET /api/elearning/sertifikat/{kode}` — Daftar 4 kelas tetap E-Learning dan verifikasi publik kode sertifikat (Schema v4).
+
+### API Portal Pendaftar & Admin Organisasi / Open Recruitment (Schema v3)
+
+- **Portal Pendaftar (`/api/pendaftar/*`, `PendaftarAuth`, limit 3 MiB)**: `GET /api/pendaftar/dashboard` (kelengkapan 7 field & status seleksi), `GET/PATCH /api/pendaftar/profile`, `POST/GET /api/pendaftar/berkas` (foto & CV maks. 2 MB), `POST /api/pendaftar/change-password`, `POST /api/pendaftar/logout`. Role `pendaftar` diblokir `403` dari seluruh `/api/admin/*`.
+- **Admin Organisasi & Oprec (`/api/admin/...`, `AuthUser`)**: `GET/PATCH /api/admin/organisasi/profil`, `GET /api/admin/organisasi/ringkasan`, CRUD `/api/admin/jabatan*` & `/api/admin/divisi*` (409 bila dipakai), `/api/admin/pengurus*` (+ `/me` & `/promote`), CRUD `/api/admin/artikel*`, serta manajemen pendaftar `/api/admin/pendaftar*`.
+
+### API & Halaman E-Learning Interaktif (Schema v4)
+
+- **4 Kelas Tetap (1-class lock)**: `it-network` (`network`), `cinematography` (`cinema`), `programming` (`programming`), dan `graphic-design` (`design`), di-seed otomatis saat startup. Siswa terkunci ke 1 kelas (`POST /api/elearning/enroll`, `409` bila memilih ulang) dan hanya `admin` yang bisa mereset (`DELETE /api/admin/elearning/enrollments/{user_id}`). Peran pemateri digabung ke `admin`.
+- **Video Gate (Tanpa Watch Timer)**: Materi menautkan video `instagram` atau `tiktok` + membuka app/web resmi; peserta wajib mengunggah screenshot bukti like (`PNG`/`JPG`/`JPEG` <= 2 MB) ke `POST /api/elearning/materi/{id}/unlock` untuk membuka tugas dan mencatat `absen_at`. Admin dapat menolak bukti (`rejected`), yang kembali mengunci pengiriman (`403`).
+- **Lab & Form Terkonfigurasi Admin**: Admin memilih `mode_aktivitas` (`form_only` atau `lab_and_form`) dan template kelas: Cisco Packet Tracer-style (`NetworkPacketLab`), Kamera Virtual + CapCut Lite (`CinemaStudioLab`), W3Schools Tryit khusus HTML/CSS/JS/Bootstrap 5 tanpa PHP/PHP-WASM (`ProgrammingSandboxLab`), dan Figma/Canva Studio + Low-Fi Wireframe (`DesignWorkspaceLab`). Auto-check berjalan di server (`evaluate_submission`), sementara gambar desain/bukti like dinilai manual dan E-Sertifikat diunggah manual oleh admin.
+- **Rute Frontend**: `/elearning`, `/elearning/materi/[id]`, `/elearning/sertifikat`, dan `/elearning/studio` (khusus `admin`).
 
 ### API Admin — Sekum & Bendum (perlu login)
 
@@ -198,8 +219,15 @@ cd backend && cargo clippy --all-targets -- -D warnings && cargo test
 cd frontend && npx tsc --noEmit && npm run lint && npm run build
 ```
 
-Semua perintah di atas sudah terverifikasi pada 2026-12-03 (backend clippy
-bersih, 23 test lolos; frontend `npm install`, `tsc`, `lint`, dan `build`
-semuanya exit 0). Pengujian end-to-end live 38 cek dengan database sekali
-pakai juga lolos pada 2026-12-03 (SPJ PDF, QR absen, preset OFA, inquiry
-tetap tersimpan setelah restart).
+Semua perintah di atas sudah terverifikasi pada **2026-12-07** (`cargo build`
+5,66 dtk; `cargo clippy` bersih 0 masalah; `cargo test` **32 test lolos**;
+frontend `tsc`, `eslint`, dan `next build` semuanya exit `0`). Uji
+end-to-end live pada **2026-12-07** terhadap database sekali pakai di
+`/tmp` (port sementara backend `18081` & Next.js `13005`) lulus **38/38
+cek** — mencakup endpoint publik existing (`/api/health`, `/api/homepage`,
+`/api/news`), E-Learning (4 kelas, lock 1 kelas, Video Gate tanpa timer,
+penolakan bukti like, auto-check, grading manual, sertifikat manual,
+reset enrollment), serta SSR `200` pada `/`, `/elearning`,
+`/elearning/sertifikat`, `/elearning/studio`, dan `/elearning/materi/2`.
+(Sebelumnya pada 2026-12-03, uji live 38 cek untuk SPJ PDF, QR absen,
+preset OFA, dan persistensi inquiry juga lulus).

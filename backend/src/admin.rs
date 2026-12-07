@@ -24,7 +24,7 @@ use crate::data::InquiryRecord;
 use crate::routes::AppState;
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
-const ALLOWED_EXTENSIONS: [&str; 7] = ["pdf", "png", "jpg", "jpeg", "docx", "xlsx", "csv"];
+const ALLOWED_EXTENSIONS: [&str; 8] = ["pdf", "png", "jpg", "jpeg", "webp", "docx", "xlsx", "csv"];
 
 pub fn admin_router() -> Router<AppState> {
     Router::new()
@@ -55,9 +55,12 @@ pub fn admin_router() -> Router<AppState> {
         // Dashboard
         .route("/api/admin/dashboard", get(dashboard))
         .route("/api/admin/dashboard/kalender", get(dashboard_kalender))
-        // Sekum + Bendum modules
+        // Sekum + Bendum + Organisasi + Oprec + E-Learning modules
         .merge(crate::sekum::sekum_router())
         .merge(crate::bendum::bendum_router())
+        .merge(crate::organisasi::admin_organisasi_router())
+        .merge(crate::oprec::admin_oprec_router())
+        .merge(crate::elearning::admin_elearning_router())
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,19 +1024,39 @@ async fn upload_file(
     if !ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
         return Err(err_response(
             StatusCode::BAD_REQUEST,
-            "File type not allowed. Allowed: pdf, png, jpg, jpeg, docx, xlsx, csv.",
+            "File type not allowed. Allowed: pdf, png, jpg, jpeg, webp, docx, xlsx, csv.",
             vec!["file".to_string()],
         ));
     }
-    if visibility != "keuangan" {
-        visibility = "umum".to_string();
-    }
-    if visibility == "keuangan" && !auth.can_access_finance() {
-        return Err(err_response(
-            StatusCode::FORBIDDEN,
-            "Only bendum, admin, or ketua can upload keuangan files.",
-            vec![],
-        ));
+    match visibility.as_str() {
+        "keuangan" => {
+            if !auth.can_access_finance() {
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "Only bendum, admin, or ketua can upload keuangan files.",
+                    vec![],
+                ));
+            }
+        }
+        "publik" => {
+            if !auth.can_manage_org() {
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "Only admin or sekum can upload publik files.",
+                    vec![],
+                ));
+            }
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                return Err(err_response(
+                    StatusCode::BAD_REQUEST,
+                    "Public media must be an image (png, jpg, jpeg, webp).",
+                    vec!["file".to_string()],
+                ));
+            }
+        }
+        _ => {
+            visibility = "umum".to_string();
+        }
     }
     let stored_name = format!("{}.{}", hex_token(16), ext);
     let dir = upload_dir(&state);
@@ -1093,12 +1116,16 @@ async fn list_files(
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
     };
-    // Finance files are only listed to finance roles.
-    let items = if auth.can_access_finance() {
-        items
-    } else {
-        items.into_iter().filter(|f| f.visibility != "keuangan").collect()
-    };
+    // Finance files are only listed to finance roles; pendaftar files only to admin/sekum;
+    // elearning files only to admin.
+    let items = items
+        .into_iter()
+        .filter(|f| {
+            (f.visibility != "keuangan" || auth.can_access_finance())
+                && (f.visibility != "pendaftar" || auth.can_manage_org())
+                && (f.visibility != "elearning" || auth.role == ROLE_ADMIN)
+        })
+        .collect();
     Ok(Json(items))
 }
 
@@ -1120,6 +1147,20 @@ async fn download_file(
         return Err(err_response(
             StatusCode::FORBIDDEN,
             "This file is restricted to bendum, admin, or ketua.",
+            vec![],
+        ));
+    }
+    if file.visibility == "pendaftar" && !auth.can_manage_org() {
+        return Err(err_response(
+            StatusCode::FORBIDDEN,
+            "This file is restricted to admin or sekum.",
+            vec![],
+        ));
+    }
+    if file.visibility == "elearning" && auth.role != ROLE_ADMIN {
+        return Err(err_response(
+            StatusCode::FORBIDDEN,
+            "This file is restricted to admin.",
             vec![],
         ));
     }

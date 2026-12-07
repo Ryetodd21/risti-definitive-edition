@@ -1,6 +1,6 @@
 # Memory Proyek RisTI Definitive Edition
 
-Terakhir dicocokkan: 2026-12-03. Berlaku hanya untuk direktori `/home/terio-op/risti-definitive-edition/` (`backend/`, `frontend/`, `README.md`). Proyek ini terpisah dari repositori lain di home directory (`server/`, `website/`, `monitor-ung-app/`); jangan ubah proyek lain saat bekerja di sini.
+Terakhir dicocokkan: 2026-12-07. Berlaku hanya untuk direktori `/home/terio-op/risti-definitive-edition/` (`backend/`, `frontend/`, `README.md`, `PRD.md`, `plan.md`). Proyek ini terpisah dari repositori lain di home directory (`Risti-website/`, `server/`, `website/`, `monitor-ung-app/`); jangan ubah proyek lain saat bekerja di sini.
 
 ## Asal desain dan batasan konten
 
@@ -12,26 +12,29 @@ Terakhir dicocokkan: 2026-12-03. Berlaku hanya untuk direktori `/home/terio-op/r
 
 | Komponen | Stack | File utama |
 | --- | --- | --- |
-| `backend/` | Rust edition 2024, Axum `0.8`, Tokio `1`, Serde `1`, tower-http `0.6` | `src/main.rs`, `src/data.rs`, `src/routes.rs` |
-| `frontend/` | Next.js `16.5.0` (App Router, Turbopack), React `19.3.1`, TypeScript `5`, Tailwind CSS `4`, ESLint `9`, `lucide-react` | `next.config.ts`, `src/lib/types.ts`, `src/lib/api.ts`, `src/components/*`, `src/app/*` |
+| `backend/` | Rust edition 2024, Axum `0.8`, Tokio `1`, Serde `1`, tower-http `0.6`, rusqlite `0.32` (WAL, Schema v4), bcrypt `0.17`, rand `0.9`, chrono `0.4`, printpdf `0.7`, qrcode `0.14` | `src/main.rs`, `src/data.rs`, `src/routes.rs`, `src/db.rs`, `src/auth.rs`, `src/common.rs`, `src/admin.rs`, `src/sekum.rs`, `src/bendum.rs`, `src/spj_pdf.rs`, `src/organisasi.rs`, `src/oprec.rs`, `src/elearning.rs` |
+| `frontend/` | Next.js `16.5.0` (App Router, Turbopack), React `19.3.1`, TypeScript `5`, Tailwind CSS `4`, ESLint `9`, `lucide-react` | `next.config.ts`, `src/lib/{types,api,elearning-types,elearning-api}.ts`, `src/components/*`, `src/components/elearning/*`, `src/app/{page,programs,events,news,admin,elearning}/...` |
 
 - Pertahankan blok aturan bawaan Next.js di `frontend/AGENTS.md` (otomatis dikelola CLI Next.js).
 
 ## Kontrak API dan perilaku kunci
 
-- **Server Rust**: listen `0.0.0.0:${PORT:-8080}`, `DefaultBodyLimit::max(64 * 1024)`, CORS dikontrol `CORS_ORIGIN` (default `http://localhost:3000,http://localhost:3005,http://127.0.0.1:3005`). Axum 0.8 memakai sintaks path `{slug}`.
-- **Endpoint**:
-  - `GET /api/health` — readiness JSON.
-  - `GET /api/alerts` — daftar banner pengumuman aktif.
-  - `GET /api/shell` — payload ringan (`alerts`, `utility_links`, `utility_menus`, `primary_nav`, `footer_columns`, `image_credits`) untuk semua halaman dalam.
-  - `GET /api/homepage` — payload penuh 14 section beranda.
-  - `GET /api/programs?level=&q=`, `GET /api/events?category=&q=`, `GET /api/news?category=&q=`, `GET /api/search?q=` — menyaring terhadap `#[serde(skip)] pub search_blob` lowercase yang dipra-komputasi di `build_catalog()` **sebelum** `homepage` dibentuk. `q` dibatasi `<= 120` karakter (`400` jika berlebih).
-  - `GET /api/events/{slug}`, `GET /api/news/{slug}` — lookup via `find_by_slug`, `404` JSON jika tidak ada.
-  - `POST /api/inquiries` — validasi `name` (`2..=100`), `email` (`<= 254`, tanpa spasi, ada `@` dan domain bertitik), `level` (`undergraduate`|`graduate`|`continuing`), `program` (`<= 120`), `message` (`<= 1000`); mengembalikan `201` atau `400` beserta `fields`.
-- **`shortcut` aktif**: penyimpanan inquiry memakai `RwLock<Vec<InquiryRecord>>` di memori berbatas `MAX_INQUIRIES = 500` (`429` saat penuh); data hilang bila backend restart. Upgrade ke SQLite/Postgres bila butuh persistensi.
+- **Server Rust & DB SQLite (Schema v4)**: listen `0.0.0.0:${PORT:-8080}`, migrasi otomatis `v1`–`v4` di `backend/data/risti.db` (WAL) dan berkas unggahan di `UPLOAD_DIR` (`data/uploads`). Limit body per kelompok route: `64 KiB` (publik), `3 MiB` (`/api/pendaftar/*` dan `/api/elearning/*`), `10 MiB` (`/api/admin/*`). CORS dikontrol `CORS_ORIGIN` (default `http://localhost:3000,http://localhost:3005,http://127.0.0.1:3005`, mengizinkan `GET/POST/PATCH/DELETE` dan `Authorization`). Axum 0.8 memakai sintaks path `{slug}` / `{id}`.
+- **Otentikasi & Isolasi Peran (`src/auth.rs`)**:
+  - `AuthUser` memvalidasi token Bearer `rt_…` untuk `/api/admin/*` dan **menolak role `pendaftar` dengan `403`**.
+  - `PendaftarAuth` membatasi `/api/pendaftar/*` hanya untuk `pendaftar`.
+  - `LearnerAuth` mengizinkan akun aktif mana pun mengakses rute peserta `/api/elearning/*`, sedangkan rute pengelola `/api/admin/elearning/*` khusus `ROLE_ADMIN` (pemateri digabung ke `admin`).
+- **Endpoint Katalog Publik & Inquiry**:
+  - `GET /api/health`, `GET /api/alerts`, `GET /api/shell`, `GET /api/homepage`, `GET /api/programs?level=&q=`, `GET /api/events?category=&q=`, `GET /api/news?category=&q=`, `GET /api/search?q=` (`q <= 120` karakter), `GET /api/events/{slug}`, `GET /api/news/{slug}`.
+  - `POST /api/inquiries` — validasi `name` (`2..=100`), `email` (`<= 254`, tanpa spasi, ada `@` dan domain bertitik), `level` (`undergraduate`|`graduate`|`continuing`), `program` (`<= 120`), `message` (`<= 1000`); tersimpan persisten di tabel SQLite `inquiries` (kapasitas `MAX_INQUIRIES = 500`, `429` saat penuh; daftar admin di `GET /api/admin/inquiries`).
+- **Endpoint Sekum, Bendum, Organisasi & Oprec**: selengkapnya di [`backend/IMPLEMENTATION.md`](backend/IMPLEMENTATION.md).
+- **Kontrak E-Learning Interaktif (`src/elearning.rs` & `frontend/src/components/elearning/*`)**:
+  - Startup memanggil `seed_elearning_kelas` untuk menyediakan 4 kelas tetap (`it-network`, `cinematography`, `programming`, `graphic-design`). `elearning_enrollments` mengunci `UNIQUE(user_id)` (pilih ulang → `409`; reset hanya oleh `admin`).
+  - Video Gate (IG/TikTok) **tidak memakai watch timer**; unggah screenshot bukti like (`<= 2 MB`) di `POST /api/elearning/materi/{id}/unlock` membuka materi & mencatat `absen_at` (ditolak `rejected` oleh admin mengunci kembali ke `403`).
+  - Admin mengatur `mode_aktivitas` (`form_only` / `lab_and_form`) + template kelas. 4 lab (`NetworkPacketLab`, `CinemaStudioLab`, `ProgrammingSandboxLab` khusus HTML/CSS/JS/Bootstrap 5 tanpa PHP/PHP-WASM, `DesignWorkspaceLab` dengan Low-Fi Wireframe & upload gambar Figma/Canva untuk cek manual admin) **ber-UI terpisah dari website editorial** dengan CSS/SVG/Canvas murni dan `lucide-react` tanpa dependensi tambahan. E-Sertifikat diunggah manual oleh `admin` (`<= 5 MB`).
 - **Frontend Next.js**:
   - `next.config.ts` me-rewrite `/api/:path*` → `${API_INTERNAL_URL:-http://127.0.0.1:8080}/api/:path*`.
-  - Semua route SSR (`page.tsx`, `programs`, `news`, `news/[slug]`, `events`, `events/[slug]`) memakai `export const dynamic = "force-dynamic"` dan `cache: "no-store"` agar `next build` tidak memanggil backend dan data selalu live. Dynamic `params`/`searchParams` wajib di-`await`.
+  - Semua route SSR publik dan dinamis (`/`, `/programs`, `/news`, `/news/[slug]`, `/events`, `/events/[slug]`, `/elearning/materi/[id]`) memakai `export const dynamic = "force-dynamic"` dan `cache: "no-store"` agar `next build` tidak memanggil backend dan data selalu live. Dynamic `params`/`searchParams` wajib di-`await`.
   - Halaman `/news` dan `/events` memanggil `getShellData()` + satu fetch daftar tanpa ganda lalu menyaring kategori di memori.
   - `SiteShell` mengekspor `useSiteActions` dan `ActionNavItem` (menyatukan pemicu modal `#get-info` vs `<Link>`), membersihkan `searchLoading` saat input dikosongkan, dan mereset `inqProgram` saat `openInquiry()` dipanggil tanpa argumen.
   - `CardCarousel` menyinkronkan `activeIndex`, `atStart`, dan `atEnd` dari `scrollLeft` lewat `onScroll` + `requestAnimationFrame` (hindari `setState` sinkron di `useEffect` karena rule ESLint React 19 `react-hooks/set-state-in-effect`).

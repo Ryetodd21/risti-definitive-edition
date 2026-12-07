@@ -8,26 +8,32 @@
 > yang sudah ada, yang berlaku adalah dokumen ini + keputusan terbaru user,
 > dan kode harus diperbaiki mengikuti dokumen ini.
 >
-> Status dokumen: dibuat 2026-12-03 dari keadaan proyek yang sudah ada
-> (bukan dari nol). Bagian "Status saat ini" mencatat apa yang sudah jadi
-> dan apa yang masih terbuka pada tanggal itu.
+> Status dokumen: dibuat 2026-12-03 dari keadaan proyek yang sudah ada,
+> diperbarui **2026-12-07** mengikuti implementasi Schema v3 (Organisasi
+> & Open Recruitment) dan Schema v4 + Frontend (E-Learning Interaktif).
 
 ## 1. Ringkasan produk
 
 **RisTI Definitive Edition** adalah website dan sistem internal untuk
 **RisTI — Fine Arts, Architecture & Systems Institute**. Produk ini punya
-dua sisi yang saling melengkapi:
+empat modul dalam satu arsitektur terpadu:
 
-1. **Website publik** — etalase institusi: beranda, program studi, acara,
-   berita, dan formulir inquiry (minat). Arsitektur dan struktur informasinya
-   direkonstruksi dari `https://www.saic.edu/` (via MCP REA), lalu dibangun
-   ulang sebagai kode sendiri.
-2. **Sistem internal (admin)** — alat kerja pengurus, di dalam satu backend
-   yang sama:
-   - **Sekum (Sekretaris Umum / Administrasi):** surat, absen, jadwal &
-     proker, inventaris, pedoman.
+1. **Website publik** — etalase institusi: beranda 14 blok, program studi,
+   acara, berita statis, pencarian, dan formulir inquiry (minat), dibangun
+   ulang secara clean-room dari `https://www.saic.edu/` (via MCP REA).
+2. **Sistem internal (admin)** — alat kerja pengurus:
+   - **Sekum (Sekretaris Umum / Administrasi):** surat, absen (+ QR),
+     jadwal & proker, inventaris, pedoman.
    - **Bendum (Bendahara / Perbendaharaan):** kas umum, RAB, arsip, OFA
      (One For All), SPJ, laporan keuangan, dashboard.
+3. **Organisasi & Open Recruitment (Schema v3)** — backend profil
+   organisasi, master jabatan & divisi/bidang, pengurus & struktur,
+   artikel CMS berbasis DB, serta pendaftaran & portal mandiri `pendaftar`.
+4. **E-Learning Interaktif (Schema v4)** — platform belajar 4 kelas tetap
+   dengan kunci 1 kelas per siswa, Video Gate bukti like IG/TikTok tanpa
+   watch timer, 4 lab interaktif ber-UI terpisah dari gaya website, form
+   evaluasi dengan auto-check + penilaian manual, dan upload E-Sertifikat
+   manual oleh admin.
 
 Satu repo, dua aplikasi: `frontend/` (Next.js) dan `backend/` (Rust Axum).
 Repo ini **privat** dan harus tetap privat — file env production sengaja
@@ -39,12 +45,14 @@ ikut masuk git (lihat `.gitignore`).
 |---|---|---|
 | G1 | Website publik menampilkan profil institusi secara lengkap dan rapi: beranda 14 blok, program, acara, berita, pencarian | Semua halaman bisa dibuka, data selalu live dari backend, tanpa error |
 | G2 | Calon mahasiswa/pengunjung bisa mengirim inquiry dan inquiry itu tersimpan | `POST /api/inquiries` mengembalikan `201`, tersimpan di SQLite, bisa dilihat admin |
-| G3 | Sekum bisa menjalankan administrasi surat, absen, inventaris, dan pedoman dari sistem | Semua modul Sekum bisa dipakai end-to-end lewat API (dan nantinya lewat UI admin) |
+| G3 | Sekum bisa menjalankan administrasi surat, absen, inventaris, dan pedoman dari sistem | Semua modul Sekum bisa dipakai end-to-end lewat API (dan lewat `/admin` atau UI admin penuh) |
 | G4 | Bendum bisa mengelola uang secara tertib dan bisa dipertanggungjawabkan | Kas tercatat dalam rupiah bulat, RAB berstatus jelas, SPJ bisa diunduh (JSON/CSV/PDF), laporan keuangan tersedia |
 | G5 | Dana OFA (One For All) tercatat masuk dan terbagi secara transparan | Pemasukan dan pembagian tercatat, rekap menunjukkan sisa, aturan bagi bisa disimpan sebagai preset |
 | G6 | Pimpinan (ketua) bisa menyetujui RAB dan SPJ, dan melihat dashboard | Approval hanya bisa dilakukan ketua/admin; dashboard menunjukkan saldo kas, kalender, dan peringatan over-budget |
 | G7 | Keamanan dan jejak: hanya peran yang berhak yang bisa membaca/mengubah data sensitif, semua perubahan tercatat | Role matrix dipatuhi (401/403 pada akses yang tidak berhak), audit log mencatat siapa melakukan apa |
 | G8 | Sistem mudah dijalankan ulang dari nol oleh siapa pun yang diberi akses repo | Ikuti `README.md` (setup from scratch) → backend jalan di port 8080, frontend di port 3005, login pertama berhasil |
+| G9 | Organisasi & Open Recruitment (migrasi fitur `Risti-website`) siap dipakai aman tanpa menyentuh fitur lama | Profil org, jabatan, divisi, pengurus, artikel CMS, dan oprec tersedia di backend (Schema v3); `pendaftar` terisolasi `403` dari `/api/admin/*` |
+| G10 | E-Learning Interaktif 4 kelas berjalan ringan, aman, dan sesuai aturan kelas | Siswa terkunci ke 1 kelas, gate screenshot like membuka materi & absen, 4 lab (Network/Cinema/Programming/Design) & form dinilai sesuai aturan |
 
 ## 3. Pengguna dan peran
 
@@ -54,8 +62,9 @@ ikut masuk git (lihat `.gitignore`).
 | `anggota` | Membaca data umum internal (surat, jadwal, dashboard non-keuangan) |
 | `sekum` | Semua administrasi Sekum (surat, template, absen, inventaris, pedoman, proker/kegiatan) |
 | `bendum` | Semua perbendaharaan (kas, RAB, arsip, OFA, SPJ, laporan) |
-| `ketua` | Membaca keuangan + menyetujui RAB dan SPJ |
-| `admin` | Semua hal di atas + mengelola user |
+| `ketua` | Membaca keuangan + menyetujui RAB dan SPJ; peserta E-Learning (`LearnerAuth`) |
+| `pendaftar` | Akses portal mandiri `/api/pendaftar/*` (cek status, lengkapi 7 field profil, unggah foto/CV); boleh menjadi peserta E-Learning (`LearnerAuth`); **ditolak `403` pada seluruh `/api/admin/*`** |
+| `admin` | Semua hal di atas + mengelola user, master organisasi, reset kelas & sertifikat E-Learning, serta berperan sebagai **pemateri** (buat materi/template, audit bukti like, nilai manual) |
 
 Aturan peran ada di `backend/IMPLEMENTATION.md` (role matrix). **Jangan
 melonggarkan peran tanpa persetujuan user.**
@@ -70,8 +79,9 @@ melonggarkan peran tanpa persetujuan user.**
   pedoman berversi.
 - Sistem Bendum: kas umum, RAB per proker, arsip, OFA, SPJ (JSON/CSV/PDF),
   laporan per proker & laporan bendahara, dashboard kalender + kas.
-- Auth (bcrypt, Bearer <redacted> 30 hari), upload file (maks 10 MB),
-  audit log.
+- Sistem Organisasi & Open Recruitment (Schema v3 backend): profil organisasi, master jabatan & divisi/bidang, pengurus & struktur, artikel CMS, pendaftaran & portal mandiri pendaftar.
+- E-Learning Interaktif (Schema v4 backend + frontend): 4 kelas (`it-network`, `cinematography`, `programming`, `graphic-design`), kunci 1 kelas per siswa, Video Gate IG/TikTok (screenshot like), `form_only` / `lab_and_form`, 4 UI lab terpisah murni CSS/SVG/Canvas + `lucide-react`, auto-check + grading manual admin, serta upload E-Sertifikat manual & verifikasi publik.
+- Auth (bcrypt, Bearer `rt_…` 30 hari, ekstraktor `AuthUser`/`PendaftarAuth`/`LearnerAuth`), upload file (maks 10 MB umum/keuangan, 2 MB bukti/lampiran/berkas, 5 MB sertifikat), audit log.
 
 ### Tidak termasuk (non-goals — jangan dikerjakan tanpa persetujuan user)
 
@@ -83,44 +93,50 @@ melonggarkan peran tanpa persetujuan user.**
 - PDF untuk template surat (masih JSON draft saja) — sampai user meminta.
 - Menyelaraskan dengan pekerjaan Refly yang lama — diputuskan user untuk
   dilewati; Bendum dibangun baru dari planning doc.
-- Mengubah API publik tanpa persetujuan user.
+- Mengubah API publik katalog tanpa persetujuan user.
+- **E-Learning:** tanpa watch timer video, tanpa role `pemateri` terpisah (digabung ke `admin`), tanpa PHP maupun PHP-WASM (kelas programming mentok di HTML, CSS, JavaScript, dan Bootstrap 5), serta tanpa generator PDF otomatis untuk E-Sertifikat (diunggah manual oleh `admin`).
 
-## 5. Status saat ini (per 2026-12-03)
+## 5. Status saat ini (per 2026-12-07)
 
 ### Sudah jadi dan terverifikasi
 
 - **Frontend publik:** beranda + 14 blok, `/programs`, `/events`,
   `/events/[slug]`, `/news`, `/news/[slug]`, pencarian, inquiry.
-  Verifikasi: `tsc`, `lint`, `build` lolos.
-- **Backend publik:** `GET /api/health|alerts|shell|homepage|programs|
-  events|news|search`, `POST /api/inquiries` (tersimpan di SQLite,
-  skema v2, maks 500 baris).
-- **Backend Sekum + Bendum:** semua modul Fase 0–4 selesai, termasuk
-  SPJ PDF, QR absen, preset aturan OFA, dan inquiry di SQLite.
-  Verifikasi: `cargo clippy` bersih, `cargo test` 23 lolos, 72 + 38
-  live curl checks 0 gagal. Backend production di port 8080 sudah
-  menjalankan build terbaru (restart 2026-12-03 16:45 WITA).
-- **Skill agent:** Ponytail terpasang di `ponytail/` + router
-  `ponytail/AGENT.md`; semua agent wajib baca itu dulu (lihat §10).
-- **Git:** commit lokal `f64d69e` (backend) belum di-push — butuh
-  Personal Access Token GitHub atau push manual dari laptop.
+- **Frontend `/admin` console uji:** `frontend/src/app/admin/page.tsx`
+  untuk pengujian endpoint Sekum, Bendum, Users, dan Inquiries dengan
+  token Bearer sementara.
+- **Frontend E-Learning Interaktif:** `/elearning`, `/elearning/materi/[id]`,
+  `/elearning/sertifikat`, `/elearning/studio`, beserta 4 lab UI terpisah
+  (`NetworkPacketLab`, `CinemaStudioLab`, `ProgrammingSandboxLab`,
+  `DesignWorkspaceLab`), Video Gate, dan panel form tanpa dependensi baru.
+  Verifikasi frontend: `npx tsc --noEmit` & `npm run lint` bersih (0 error);
+  `npm run build` exit `0`.
+- **Backend lengkap (Schema v4):**
+  - Publik & Inquiry SQLite (`data.rs`, `routes.rs`).
+  - Sekum + Bendum + PDF SPJ + QR Absen + OFA Preset (`sekum.rs`, `bendum.rs`, `spj_pdf.rs`).
+  - Organisasi + Open Recruitment (`organisasi.rs`, `oprec.rs`, `PendaftarAuth`).
+  - E-Learning Interaktif (`elearning.rs`, `LearnerAuth`).
+  - Verifikasi: `cargo build` & `cargo clippy --all-targets -- -D warnings`
+    bersih; `cargo test` **32 lolos, 0 gagal**; uji live HTTP E2E + Next.js
+    SSR pada port sementara `18081`/`13005` dengan DB `/tmp` **38/38 cek lolos**.
 
 ### Masih terbuka (belum dikerjakan)
 
-1. **UI admin (dashboard Sekum/Bendum) belum ada.** Backend admin
-   sudah lengkap, tapi frontend hanya punya halaman publik — belum ada
-   halaman `/admin` untuk login, surat, kas, RAB, SPJ, dan lain-lain.
-   Ini pekerjaan frontend terbesar berikutnya.
-2. **Password admin sementara belum diganti.** Akun seed
+1. **Frontend Organisasi & Open Recruitment + UI penuh Sekum/Bendum:**
+   backend Schema v3 sudah lengkap, namun rute frontend `/tentang`,
+   `/struktur-organisasi`, `/artikel`, `/pendaftaran`, `/pendaftar`, dan
+   halaman admin penuh di luar console `/admin` masih menunggu pengerjaan
+   Tahap 2 (`plan.md`).
+2. **Restart layanan produksi (port `8080` & `3005`) & uji GUI browser nyata:**
+   verifikasi E2E v4 memakai proses sementara di `/tmp`; server produksi
+   perlu di-restart untuk memuat build terbaru, dan interaksi browser GUI
+   (drag/drop, webcam, embed IG/TikTok/Figma/Canva) belum diuji langsung.
+3. **Password admin sementara belum diganti.** Akun seed
    `admin@risti.local` masih memakai password sementara yang tertulis
    di `README.md`/`IMPLEMENTATION.md`. Harus diganti lewat
    `POST /api/admin/auth/change-password` segera.
-3. PDF output untuk template surat.
-4. Push git ke origin (butuh PAT).
-5. Figma GlassyDashboard (Trends/Metrics/Operations) masih terblokir
-   limit tool-call Figma MCP Starter.
-6. Disk laptop 90% penuh (±15 GB bebas) — ada >25 GB kandidat bersih-bersih,
-   belum dipilih user.
+4. PDF output untuk template surat & push git ke origin.
+5. Figma GlassyDashboard (Trends/Metrics/Operations) terblokir limit tool-call Figma MCP Starter; kandidat bersih-bersih disk laptop belum dipilih user.
 
 ## 6. Frontend — apa yang perlu dikerjakan
 
@@ -129,12 +145,10 @@ melonggarkan peran tanpa persetujuan user.**
 - Stack: Next.js 16.5 (App Router, Turbopack), React 19, TypeScript 5,
   Tailwind CSS 4, `lucide-react`. Port **3005** (port 3000 sudah dipakai
   layanan lain). Alias `@/*` → `./src/*`.
-- Halaman: `/` (beranda 14 blok), `/programs`, `/events`, `/events/[slug]`,
-  `/news`, `/news/[slug]` — semuanya SSR `force-dynamic` + `cache:
-  "no-store"` agar data selalu live dan `next build` tidak memanggil
-  backend. Komponen: `SiteShell`, `HeroSection`, `CardCarousel`,
-  `ProgramsExplorer`, `MediaExplorer`, `EventsAndNews`,
-  `VideoTestimonials`, `ArtworkFrame`.
+- Halaman yang sudah ada:
+  - Publik: `/` (beranda 14 blok), `/programs`, `/events`, `/events/[slug]`, `/news`, `/news/[slug]` — semuanya SSR `force-dynamic` + `cache: "no-store"`.
+  - Admin console uji: `/admin` (`frontend/src/app/admin/page.tsx`) untuk menguji endpoint Sekum & Bendum.
+  - E-Learning Interaktif: `/elearning`, `/elearning/materi/[id]`, `/elearning/sertifikat`, dan `/elearning/studio` memakai `src/lib/elearning-api.ts` + `src/lib/elearning-types.ts`. Keempat UI lab (`NetworkPacketLab`, `CinemaStudioLab`, `ProgrammingSandboxLab`, `DesignWorkspaceLab`) **sengaja berbeda dari UI website editorial** agar menyerupai ruang kerja alat masing-masing (Cisco Packet Tracer, Dark NLE CapCut + Viewfinder, W3Schools Tryit, Studio Figma/Canva + Low-Fi Wireframe) dengan CSS/SVG/Canvas murni + `lucide-react`.
 - Palet & tipografi: kanvas `#000000/#FFFFFF/#FAFAFA/#EDEDED/#DFDFDF/
   #5D6966`, aksen `#00A1CA/#F7DC05/#E1E327/#EC0B88/#FF7175/#00B0AB/
   #F99D1E/#EF4123`; font `Montserrat` + `Barlow Condensed`.
@@ -153,13 +167,8 @@ melonggarkan peran tanpa persetujuan user.**
 
 ### Yang masih perlu dibuat (frontend)
 
-1. **Halaman admin** (`/admin/...`): login (pakai token Bearer),
-   lalu layar untuk Sekum (surat, absen + QR, inventaris, pedoman,
-   jadwal) dan Bendum (kas, RAB, OFA, SPJ, laporan, dashboard).
-   Ikuti role matrix §3 — sembunyikan menu/angka keuangan dari peran
-   yang tidak berhak (sekum/anggota tidak melihat angka kas).
-2. Perbaikan visual/konten hanya mengikuti desain Figma
-   ("RisTI Definitive Edition — Website Design") dan PRD ini.
+- Halaman `/admin` terpadu (dashboard visual penuh Sekum/Bendum di luar console uji saat ini) serta frontend Organisasi & Open Recruitment (`/tentang`, `/struktur-organisasi`, `/artikel`, `/pendaftaran`, `/pendaftar`) sesuai [`plan.md`](plan.md) §5.
+- Perbaikan visual/konten hanya mengikuti desain Figma ("RisTI Definitive Edition — Website Design") dan PRD ini; identitas visual 4 lab E-Learning dipertahankan terpisah per kelas.
 
 ## 7. Backend — apa yang perlu dikerjakan
 
@@ -167,11 +176,13 @@ melonggarkan peran tanpa persetujuan user.**
 
 - Stack: Rust edition 2024, Axum 0.8, Tokio, Serde, rusqlite 0.32
   (bundled), bcrypt, printpdf (SPJ PDF), qrcode SVG. Port **8080**.
-  Database `data/risti.db` (SQLite, WAL, migrasi berversi, skema v2).
-  Upload `data/uploads/` (maks 10 MB; pdf/png/jpg/jpeg/docx/xlsx/csv).
-- File: `src/main.rs`, `src/data.rs`, `src/routes.rs` (API publik),
-  `src/db.rs`, `src/auth.rs`, `src/admin.rs`, `src/common.rs`,
-  `src/sekum.rs`, `src/bendum.rs`, `src/spj_pdf.rs`.
+  Database `data/risti.db` (SQLite, WAL, migrasi berversi, **skema v4**).
+  Upload `data/uploads/` (umum/keuangan maks 10 MB; oprec/elearning bukti
+  & lampiran maks 2 MB; sertifikat manual maks 5 MB).
+- File (`backend/src/`): `main.rs`, `data.rs`, `routes.rs` (API publik
+  & perakitan router), `db.rs`, `auth.rs` (`AuthUser`, `PendaftarAuth`,
+  `LearnerAuth`), `admin.rs`, `common.rs`, `sekum.rs`, `bendum.rs`,
+  `spj_pdf.rs`, `organisasi.rs`, `oprec.rs`, `elearning.rs`.
 
 ### Modul dan aturan kunci
 
@@ -198,9 +209,13 @@ melonggarkan peran tanpa persetujuan user.**
   laporan per proker & laporan bendahara (JSON + CSV); dashboard
   (saldo kas, proker aktif, kegiatan mendatang, transaksi terbaru,
   peringatan over-budget, ringkasan OFA).
+- **Organisasi & Oprec (`organisasi.rs`, `oprec.rs`):** profil organisasi & tanggal oprec WITA (`UTC+8`), master jabatan & divisi (tolak hapus `409` jika dipakai), pengurus + self-service `/api/admin/pengurus/me`, artikel CMS, dan pendaftar terisolasi di `/api/pendaftar/*` (kelengkapan 7 field).
+- **E-Learning Interaktif (`elearning.rs`):** 4 kelas tetap (`it-network`, `cinematography`, `programming`, `graphic-design`) dengan kunci 1 kelas (`UNIQUE(user_id)`), Video Gate IG/TikTok tanpa watch timer (`absen_at` tercatat saat unggah screenshot like), pilihan admin `form_only` / `lab_and_form`, auto-check server-side + grading manual admin (khusus gambar desain & status `lulus`/`revisi`), serta upload E-Sertifikat manual (`PDF`/`PNG`/`JPG`/`JPEG`).
 - **Bersama:** tabel `proker` & `kegiatan` dipakai kedua sistem;
   `GET /api/admin/jadwal`; audit log mencatat siapa melakukan apa;
-  file bertanda `keuangan` hanya bisa diunduh bendum/admin/ketua.
+  file bertanda `keuangan` hanya bisa diunduh `bendum`/`admin`/`ketua`,
+  `pendaftar` hanya `admin`/`sekum` atau pemilik, dan `elearning` hanya
+  `admin` atau peserta pemilik berkas melalui `/api/elearning/files/{id}`.
 
 ### Aturan backend (wajib)
 
@@ -218,11 +233,8 @@ melonggarkan peran tanpa persetujuan user.**
 - Frontend memanggil backend lewat rewrite `/api/*` (browser) dan
   `API_INTERNAL_URL` (server-side). CORS default mengizinkan
   `localhost:3000`, `localhost:3005`, `127.0.0.1:3005`.
-- Bentuk respons API publik tidak berubah: halaman publik membaca
-  `GET /api/homepage`, `/api/shell`, `/api/programs`, `/api/events`,
-  `/api/news`, `/api/search`, dan mengirim `POST /api/inquiries`.
-- Admin UI (saat dibangun) memanggil `/api/admin/...` dengan header
-  `Authorization: Bearer <token>` dan mengikuti role matrix §3.
+- Bentuk respons API katalog publik tidak berubah (`GET /api/homepage`, `/api/shell`, `/api/programs`, `/api/events`, `/api/news`, `/api/search`, `POST /api/inquiries`), disertai API publik Schema v3 & v4 (`/api/media/{id}`, `/api/organisasi/*`, `/api/artikel*`, `/api/pendaftaran*`, `/api/elearning/kelas`, `/api/elearning/sertifikat/{kode}` — semuanya limit body `64 KiB`).
+- Portal Pendaftar (`/api/pendaftar/*`, `PendaftarAuth`, limit `3 MiB`), peserta E-Learning (`/api/elearning/*`, `LearnerAuth`, limit `3 MiB`), dan Admin/Sekum/Bendum/E-Learning Studio (`/api/admin/*`, `AuthUser`, limit `10 MiB`) selalu memakai header `Authorization: Bearer <token>` dan mengikuti role matrix.
 - Validasi inquiry: `name` 2–100 karakter, `email` valid (≤254,
   ada `@` dan domain bertitik), `level` salah satu dari
   `undergraduate|graduate|continuing`, `program` ≤120, `message`
@@ -240,12 +252,13 @@ berikutnya:
 4. **Fase 2 — Bendum:** kas, RAB, arsip, OFA.
 5. **Fase 3 — SPJ & laporan:** SPJ (JSON/CSV/PDF), laporan.
 6. **Fase 4 — Dashboard:** saldo, kalender, peringatan.
-7. **Item tertunda:** PDF SPJ, QR absen, preset OFA, inquiry ke SQLite.
-8. **Berikutnya (sesuai prioritas):**
+7. **Schema v3 — Organisasi & Open Recruitment (Backend):** `MIGRATION_V3`, `organisasi.rs`, `oprec.rs`, `PendaftarAuth`.
+8. **Schema v4 & Frontend — E-Learning Interaktif:** `MIGRATION_V4`, `elearning.rs`, `LearnerAuth`, serta halaman & 4 lab terpisah `/elearning*`.
+9. **Berikutnya (sesuai prioritas):**
    a. Ganti password admin sementara (§5).
-   b. **UI admin frontend** — pekerjaan terbesar berikutnya (§6).
+   b. **Frontend Organisasi/Oprec & UI admin penuh Sekum/Bendum** (`plan.md` §5).
    c. PDF template surat.
-   d. Push git ke origin.
+   d. Push git ke origin & restart server produksi (`8080`/`3005`).
    e. Lanjutkan Figma GlassyDashboard saat limit MCP pulih.
 
 Setiap fase selesai harus lolos verifikasi §11 sebelum lanjut ke fase
@@ -273,16 +286,17 @@ berikutnya.
 Sebuah pekerjaan dianggap selesai hanya kalau:
 
 - Backend: `cd backend && cargo clippy --all-targets -- -D warnings
-  && cargo test` bersih (saat ini: 23 test lolos).
+  && cargo test` bersih (terverifikasi 2026-12-07: **32 test lolos**).
 - Frontend: `cd frontend && npx tsc --noEmit && npm run lint &&
   npm run build` bersih.
-- Perilaku dicek live (bukan cuma "kode terlihat benar"): endpoint
-  mengembalikan status dan bentuk yang dijanjikan di PRD ini, termasuk
-  kasus 401/403 untuk peran yang tidak berhak.
+- Perilaku dicek live (terverifikasi 2026-12-07: **38/38 cek** E2E +
+  Next.js SSR lulus pada port sementara): endpoint mengembalikan status
+  dan bentuk yang dijanjikan di PRD ini, termasuk kasus 401/403 untuk
+  peran yang tidak berhak.
 - Tidak ada regresi pada API publik dan halaman yang sudah jadi.
-- Perubahan dicatat: perbarui `README.md`/`backend/IMPLEMENTATION.md`
-  bila endpoint, peran, atau cara jalan berubah; perbarui PRD ini bila
-  goal atau ruang lingkup berubah (atas persetujuan user).
+- Perubahan dicatat: perbarui `README.md`/`backend/IMPLEMENTATION.md`/`plan.md`/
+  `AGENTS.md` bila endpoint, peran, atau cara jalan berubah; perbarui PRD ini
+  bila goal atau ruang lingkup berubah (atas persetujuan user).
 
 ## 12. Keputusan yang sudah dibuat (decision log)
 
@@ -295,13 +309,15 @@ Sebuah pekerjaan dianggap selesai hanya kalau:
 - Inquiries lama yang masih di memori tidak bisa dipulihkan (hilang
   saat restart sebelum migrasi SQLite).
 - Ponytail dipakai sebagai skill wajib semua agent di repo ini.
+- Migrasi Organisasi/Oprec (`Risti-website` → `risti-definitive-edition`): ambil fitur, bukan kode Laravel/Blade-nya; bangun backend Schema v3 dulu dengan peran `pendaftar` terisolasi `403` dari `/api/admin/*` (dikonfirmasi 2026-12-07).
+- E-Learning Interaktif (Schema v4, dikonfirmasi 2026-12-07): tanpa dependensi baru (CSS/SVG/Canvas murni + `lucide-react`); peran pemateri digabung ke `admin`; kunci 1 kelas per siswa; Video Gate IG/TikTok tanpa watch timer (unlock via screenshot bukti like + absensi); mode aktivitas `form_only` / `lab_and_form` dipilih admin; 4 lab ber-UI terpisah dari website editorial; programming tanpa PHP/PHP-WASM (mentok HTML/CSS/JS/Bootstrap 5); nilai angka/teks/konfigurasi di-auto-check kecuali gambar dicek manual admin; E-Sertifikat diunggah manual oleh admin.
 
 ## 13. Dokumen terkait
 
 - `README.md` — setup dari nol, daftar endpoint, cara jalan.
 - `AGENTS.md` — memori proyek: kontrak API, stack, palet, aturan operasi.
-- `backend/IMPLEMENTATION.md` — detail implementasi admin (endpoint
-  lengkap, role matrix, model data, verifikasi).
+- `plan.md` — rencana migrasi Organisasi/Oprec & arsitektur E-Learning Interaktif.
+- `backend/IMPLEMENTATION.md` — detail implementasi backend Schema v1–v4 (endpoint lengkap, role matrix, model data, verifikasi).
 - `ponytail/AGENT.md` — router skill wajib untuk semua agent.
 - Planning awal: `risTI-backend-planning-sekum-bendum.md` (di mesin
   Muse, bukan di repo).

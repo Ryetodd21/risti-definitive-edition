@@ -40,6 +40,7 @@ impl AppState {
         let db = Db::open_in_memory().expect("in-memory database");
         db.migrate().expect("in-memory migrations");
         crate::db::seed_admin(&db);
+        crate::elearning::seed_elearning_kelas(&db);
         Self {
             catalog: Arc::new(catalog),
             db,
@@ -162,9 +163,21 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/search", get(search_catalog))
         .route("/api/inquiries", post(create_inquiry))
         .merge(crate::sekum::public_absen_router())
+        .merge(crate::organisasi::public_organisasi_router())
+        .merge(crate::oprec::public_oprec_router())
+        .merge(crate::elearning::public_elearning_router())
         .layer(DefaultBodyLimit::max(64 * 1024));
+    let pendaftar_portal =
+        crate::oprec::pendaftar_portal_router().layer(DefaultBodyLimit::max(3 * 1024 * 1024));
+    let learner_elearning =
+        crate::elearning::learner_elearning_router().layer(DefaultBodyLimit::max(3 * 1024 * 1024));
     let admin = crate::admin::admin_router().layer(DefaultBodyLimit::max(10 * 1024 * 1024));
-    public.merge(admin).layer(cors).with_state(state)
+    public
+        .merge(pendaftar_portal)
+        .merge(learner_elearning)
+        .merge(admin)
+        .layer(cors)
+        .with_state(state)
 }
 
 fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {

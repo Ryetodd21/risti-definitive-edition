@@ -175,3 +175,49 @@ pub fn hex_token(n_bytes: usize) -> String {
     let bytes: Vec<u8> = (0..n_bytes).map(|_| rng.random::<u8>()).collect();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Convert arbitrary text into a lowercase URL slug (`a-z0-9-`), collapsing
+/// consecutive separators and trimming leading/trailing hyphens (max 120 chars).
+pub fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in input.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Current calendar date (`YYYY-MM-DD`) in WITA (`Asia/Makassar`, UTC+8).
+pub fn today_wita() -> String {
+    let wita = chrono::FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset");
+    chrono::Utc::now()
+        .with_timezone(&wita)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slugify;
+
+    #[test]
+    fn slugify_normalizes_and_bounds() {
+        assert_eq!(slugify("  Programming & AI!! "), "programming-ai");
+        assert_eq!(slugify("---KSB---"), "ksb");
+        assert_eq!(slugify("!!!"), "");
+        let long = "a".repeat(150);
+        assert_eq!(slugify(&long).len(), 120);
+    }
+}

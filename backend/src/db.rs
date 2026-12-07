@@ -65,7 +65,207 @@ CREATE TABLE IF NOT EXISTS ofa_preset_items (
 CREATE INDEX IF NOT EXISTS idx_ofa_preset_items_preset ON ofa_preset_items(preset_id);
 "#;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
+/// Migration v3 (organisasi & open recruitment from Risti-website):
+/// - `profil_organisasi`: singleton organization profile + recruitment window.
+/// - `jabatan` & `divisi`: master leadership roles and bidang/divisi units.
+/// - `pengurus`: committee roster linked optionally to users/jabatan/divisi.
+/// - `artikel`: CMS articles with slug and publication status.
+/// - `pendaftar`: open-recruitment applicants linked 1:1 to `pendaftar` users.
+const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS profil_organisasi (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    nama_organisasi TEXT NOT NULL DEFAULT 'RisTI UNG',
+    akronim TEXT NOT NULL DEFAULT 'RisTI',
+    logo_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    visi TEXT NOT NULL DEFAULT '',
+    misi_json TEXT NOT NULL DEFAULT '[]',
+    sejarah TEXT NOT NULL DEFAULT '',
+    visi_kepengurusan TEXT NOT NULL DEFAULT '',
+    misi_kepengurusan_json TEXT NOT NULL DEFAULT '[]',
+    periode_sekarang TEXT NOT NULL DEFAULT '',
+    periode_kepengurusan TEXT NOT NULL DEFAULT '',
+    pendaftaran_dibuka TEXT NOT NULL DEFAULT '',
+    pendaftaran_ditutup TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS jabatan (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nama_jabatan TEXT NOT NULL UNIQUE,
+    urutan INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS divisi (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nama_divisi TEXT NOT NULL UNIQUE,
+    slug TEXT NOT NULL UNIQUE,
+    kategori TEXT NOT NULL CHECK (kategori IN ('bidang', 'divisi')),
+    deskripsi TEXT NOT NULL DEFAULT '',
+    logo_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pengurus (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER UNIQUE REFERENCES users(id) ON DELETE SET NULL,
+    nama_lengkap TEXT NOT NULL,
+    nim TEXT NOT NULL UNIQUE,
+    angkatan_akademik INTEGER NOT NULL,
+    angkatan_risti INTEGER NOT NULL,
+    jurusan TEXT NOT NULL DEFAULT '',
+    fakultas TEXT NOT NULL DEFAULT '',
+    jabatan_id INTEGER NOT NULL REFERENCES jabatan(id),
+    divisi_id INTEGER REFERENCES divisi(id),
+    foto_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artikel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    judul TEXT NOT NULL UNIQUE,
+    slug TEXT NOT NULL UNIQUE,
+    konten TEXT NOT NULL,
+    tanggal_pelaksanaan TEXT NOT NULL,
+    thumbnail_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    author_id INTEGER NOT NULL REFERENCES users(id),
+    published INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pendaftar (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    nama_lengkap TEXT NOT NULL,
+    nim TEXT NOT NULL UNIQUE,
+    jurusan TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    no_hp TEXT NOT NULL,
+    alasan_bergabung TEXT NOT NULL,
+    foto_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    cv_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'diproses' CHECK (status IN ('diproses', 'diterima', 'ditolak')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_divisi_kategori ON divisi(kategori);
+CREATE INDEX IF NOT EXISTS idx_pengurus_divisi ON pengurus(divisi_id);
+CREATE INDEX IF NOT EXISTS idx_pengurus_jabatan ON pengurus(jabatan_id);
+CREATE INDEX IF NOT EXISTS idx_artikel_tanggal ON artikel(tanggal_pelaksanaan DESC);
+CREATE INDEX IF NOT EXISTS idx_pendaftar_status ON pendaftar(status);
+"#;
+
+/// Migration v4 (E-Learning Interaktif):
+/// - `elearning_kelas`: 4 core classes (it-network, cinematography, programming, graphic-design).
+/// - `elearning_enrollments`: 1-class-per-user lock (`UNIQUE(user_id)`).
+/// - `elearning_templates`: admin-editable lab template presets per class.
+/// - `elearning_materi`: IG/TikTok video lessons + mode (`form_only` | `lab_and_form`) + form schema.
+/// - `elearning_progress`: screenshot bukti like gate + absensi + audit status.
+/// - `elearning_submissions`: form answers + lab payload + auto-check score + manual final grading.
+/// - `elearning_sertifikat`: manually uploaded e-certificates with public verification code.
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS elearning_kelas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    nama TEXT NOT NULL UNIQUE,
+    deskripsi TEXT NOT NULL DEFAULT '',
+    lab_type TEXT NOT NULL CHECK (lab_type IN ('network', 'cinema', 'programming', 'design')),
+    aktif INTEGER NOT NULL DEFAULT 1,
+    default_template_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS elearning_enrollments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    kelas_id INTEGER NOT NULL REFERENCES elearning_kelas(id),
+    enrolled_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS elearning_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kelas_id INTEGER NOT NULL REFERENCES elearning_kelas(id),
+    nama TEXT NOT NULL,
+    lab_type TEXT NOT NULL CHECK (lab_type IN ('network', 'cinema', 'programming', 'design')),
+    config_json TEXT NOT NULL,
+    dibuat_oleh INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS elearning_materi (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kelas_id INTEGER NOT NULL REFERENCES elearning_kelas(id),
+    urutan INTEGER NOT NULL DEFAULT 1,
+    judul TEXT NOT NULL,
+    ringkasan TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL CHECK (platform IN ('instagram', 'tiktok')),
+    video_url TEXT NOT NULL,
+    mode_aktivitas TEXT NOT NULL DEFAULT 'lab_and_form' CHECK (mode_aktivitas IN ('form_only', 'lab_and_form')),
+    template_id INTEGER REFERENCES elearning_templates(id) ON DELETE SET NULL,
+    template_override_json TEXT,
+    form_schema_json TEXT NOT NULL DEFAULT '[]',
+    wajib INTEGER NOT NULL DEFAULT 1,
+    published INTEGER NOT NULL DEFAULT 1,
+    dibuat_oleh INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS elearning_progress (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    materi_id INTEGER NOT NULL REFERENCES elearning_materi(id) ON DELETE CASCADE,
+    social_username TEXT NOT NULL DEFAULT '',
+    like_proof_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    gate_status TEXT NOT NULL DEFAULT 'locked' CHECK (gate_status IN ('locked', 'unlocked', 'rejected')),
+    proof_status TEXT NOT NULL DEFAULT 'pending' CHECK (proof_status IN ('pending', 'approved', 'rejected')),
+    audit_note TEXT NOT NULL DEFAULT '',
+    audited_by INTEGER REFERENCES users(id),
+    absen_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(user_id, materi_id)
+);
+CREATE TABLE IF NOT EXISTS elearning_submissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    materi_id INTEGER NOT NULL REFERENCES elearning_materi(id) ON DELETE CASCADE,
+    form_answers_json TEXT NOT NULL DEFAULT '{}',
+    lab_payload_json TEXT NOT NULL DEFAULT '{}',
+    selected_tool TEXT NOT NULL DEFAULT '',
+    design_url TEXT NOT NULL DEFAULT '',
+    lampiran_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    auto_check_json TEXT NOT NULL DEFAULT '{}',
+    auto_score INTEGER,
+    final_score INTEGER,
+    status TEXT NOT NULL DEFAULT 'dikirim' CHECK (status IN ('dikirim', 'lulus', 'revisi')),
+    feedback TEXT NOT NULL DEFAULT '',
+    dinilai_oleh INTEGER REFERENCES users(id),
+    submitted_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(user_id, materi_id)
+);
+CREATE TABLE IF NOT EXISTS elearning_sertifikat (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kode TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kelas_id INTEGER NOT NULL REFERENCES elearning_kelas(id),
+    nama_peserta TEXT NOT NULL,
+    nama_kelas TEXT NOT NULL,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    catatan TEXT NOT NULL DEFAULT '',
+    uploaded_by INTEGER NOT NULL REFERENCES users(id),
+    issued_at INTEGER NOT NULL,
+    UNIQUE(user_id, kelas_id)
+);
+CREATE INDEX IF NOT EXISTS idx_elearning_materi_kelas ON elearning_materi(kelas_id, urutan);
+CREATE INDEX IF NOT EXISTS idx_elearning_progress_user ON elearning_progress(user_id);
+CREATE INDEX IF NOT EXISTS idx_elearning_submissions_materi ON elearning_submissions(materi_id);
+CREATE INDEX IF NOT EXISTS idx_elearning_templates_kelas ON elearning_templates(kelas_id);
+"#;
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_V1),
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+];
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
