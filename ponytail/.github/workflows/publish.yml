@@ -28,3 +28,4 @@ jobs:
       # No token: id-token: write above lets npm authenticate via OIDC, and
       # provenance is attached automatically. access set in publishConfig.
       - run: npm publish
+        working-directory: ponytail

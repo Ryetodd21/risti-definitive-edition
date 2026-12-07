@@ -42,10 +42,6 @@ if (slugs.length === 0) {
 const displayName = (slug) =>
   slug.split('-').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
 
-// Minimal quoting that satisfies both POSIX sh and cmd.exe: only display names
-// (which contain a space) need wrapping; slugs, versions, paths, and flags don't.
-const quote = (a) => (/[^\w./-]/.test(a) ? `"${a}"` : a);
-
 const passthrough = process.argv.slice(2);
 const extra = passthrough.length ? ` (${passthrough.join(' ')})` : '';
 console.log(`Publishing ${slugs.length} skills to ClawHub at version ${version}${extra}:`);
@@ -59,9 +55,8 @@ for (const slug of slugs) {
     '--tags', 'latest',
     ...passthrough,
   ];
-  const cmdline = args.map(quote).join(' ');
-  console.log(`\n$ ${cmdline}`);
-  const res = spawnSync(cmdline, { stdio: 'inherit', cwd: root, shell: true });
+  console.log(`\n$ clawhub ${args.slice(1).map((arg) => JSON.stringify(arg)).join(' ')}`);
+  const res = spawnSync('clawhub', args.slice(1), { stdio: 'inherit', cwd: root });
   if (res.status !== 0) {
     console.error(
       `\nPublish failed for "${slug}" (exit ${res.status}). ` +

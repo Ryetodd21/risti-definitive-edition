@@ -23,6 +23,7 @@ test('publishing gates OIDC access on tests and pins executable dependencies', (
   assert.match(publish, /^  publish:\n    needs: test$/m);
   assert.match(publish, /^permissions:\n  contents: read\n\n/m);
   assert.match(publish, /^    permissions:\n      contents: read\n      id-token: write$/m);
+  assert.match(publish, /^        working-directory: ponytail$/m);
   assert.equal((publish.match(/^\s*id-token:/gm) || []).length, 1);
   assert.doesNotMatch(ci, /id-token:/);
   assert.match(publish, /npm install -g npm@\d+\.\d+\.\d+(?:\r?\n|$)/);
