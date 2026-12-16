@@ -729,7 +729,7 @@ export function SekumProkerKegiatanTab({
         />
       ) : (
         <div className={`${CARD_CLASS} overflow-hidden`}>
-          <div className="overflow-x-auto">
+          <div className="admin-table-scroll">
             <table className="min-w-full divide-y divide-stone-200 text-left text-sm sm:text-[15px]">
               <thead className="bg-stone-50 text-xs sm:text-[13px] font-bold text-stone-700 uppercase">
                 <tr>

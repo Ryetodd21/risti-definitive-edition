@@ -84,11 +84,21 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     let message = `API request failed (${res.status})`;
     let fields: string[] | undefined;
     try {
-      const payload = (await res.json()) as { error?: string; fields?: string[] };
-      if (payload?.error) message = payload.error;
-      if (Array.isArray(payload?.fields)) fields = payload.fields;
+      const rawText = await res.text();
+      if (rawText.trim()) {
+        try {
+          const payload = JSON.parse(rawText) as { error?: string; fields?: string[] };
+          if (payload?.error) message = payload.error;
+          if (Array.isArray(payload?.fields)) fields = payload.fields;
+        } catch {
+          const plain = rawText.trim();
+          if (!plain.startsWith("<") && plain.length <= 240) {
+            message = `${plain} (${res.status})`;
+          }
+        }
+      }
     } catch {
-      // Ignore non-JSON error body and keep HTTP status fallback.
+      // Keep HTTP status fallback if response stream cannot be read.
     }
     throw new BackendApiError(message, res.status, fields);
   }

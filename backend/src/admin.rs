@@ -801,6 +801,7 @@ async fn create_kegiatan(
 
 #[derive(Debug, Deserialize, Default)]
 pub struct KegiatanFilter {
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_i64")]
     pub proker_id: Option<i64>,
     #[serde(default)]
     pub dari: String,

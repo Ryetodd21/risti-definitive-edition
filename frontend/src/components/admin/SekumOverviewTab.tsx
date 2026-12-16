@@ -592,7 +592,7 @@ export function SekumOverviewTab({
             ) : null}
           </div>
 
-          <div className="mt-3 max-h-80 flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+          <div className="admin-scroll mt-3 max-h-80 flex-1 space-y-2.5 overflow-y-auto pr-1.5">
             {visibleAgenda.length === 0 ? (
               <EmptyState
                 icon={faCalendarDays}

@@ -1170,7 +1170,9 @@ async fn public_struktur_by_slug(
 
 #[derive(Debug, Deserialize, Default)]
 pub struct PengurusFilter {
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_i64")]
     pub divisi_id: Option<i64>,
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_i64")]
     pub jabatan_id: Option<i64>,
     #[serde(default)]
     pub q: String,
@@ -1831,6 +1833,7 @@ pub struct PublicArtikelFilter {
 pub struct AdminArtikelFilter {
     #[serde(default)]
     pub q: String,
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_bool")]
     pub published: Option<bool>,
     #[serde(flatten)]
     pub page: Pagination,

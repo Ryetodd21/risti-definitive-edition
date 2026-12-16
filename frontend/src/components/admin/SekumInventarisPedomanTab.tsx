@@ -726,7 +726,7 @@ export function SekumInventarisPedomanTab({
             />
           ) : (
             <div className={`${CARD_CLASS} overflow-hidden`}>
-              <div className="overflow-x-auto">
+              <div className="admin-table-scroll">
                 <table className="min-w-full divide-y divide-stone-200 text-left text-sm sm:text-[15px]">
                   <thead className="bg-stone-50 text-xs sm:text-[13px] font-bold text-stone-700 uppercase">
                     <tr>
@@ -1153,7 +1153,7 @@ export function SekumInventarisPedomanTab({
             Belum ada catatan riwayat untuk barang ini.
           </p>
         ) : (
-          <div className="max-h-96 space-y-2.5 overflow-y-auto pr-1">
+          <div className="admin-scroll max-h-96 space-y-2.5 overflow-y-auto pr-1.5">
             {riwayatRows.map((r) => (
               <div
                 key={r.id}
