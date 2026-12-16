@@ -199,6 +199,7 @@ async fn create_kas(
 pub struct KasFilter {
     #[serde(default)]
     pub jenis: String,
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_i64")]
     pub proker_id: Option<i64>,
     #[serde(default)]
     pub kategori: String,
@@ -810,6 +811,7 @@ async fn create_arsip(
 pub struct ArsipFilter {
     #[serde(default)]
     pub kategori: String,
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_i64")]
     pub proker_id: Option<i64>,
     #[serde(default)]
     pub q: String,
@@ -1713,6 +1715,7 @@ async fn list_spj(
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SpjFilter {
+    #[serde(default, deserialize_with = "crate::common::deserialize_opt_i64")]
     pub proker_id: Option<i64>,
     #[serde(flatten)]
     pub page: Pagination,

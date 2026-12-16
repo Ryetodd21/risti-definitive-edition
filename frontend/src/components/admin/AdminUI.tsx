@@ -524,11 +524,16 @@ export function ModalDialog({
 }) {
   useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
     }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
@@ -538,15 +543,15 @@ export function ModalDialog({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-3 sm:p-5"
+      className="admin-theme fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-stone-950/60 p-3 sm:p-5 overscroll-contain"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className={`flex max-h-[90vh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-stone-300 bg-white shadow-xl`}
+        className={`my-auto flex max-h-[88vh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-stone-300 bg-white shadow-xl`}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-red-950 bg-red-900 px-4 py-3.5 sm:px-5 text-white">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-red-950 bg-red-900 px-4 py-3.5 sm:px-5 text-white">
           <div className="flex items-center gap-2.5">
             {icon ? (
               <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-950 text-red-50">
@@ -569,7 +574,9 @@ export function ModalDialog({
             <FaIcon icon={faXmark} className="h-4 w-4" />
           </button>
         </div>
-        <div className="overflow-y-auto p-4 sm:p-5">{children}</div>
+        <div className="admin-scroll overflow-y-auto overscroll-contain p-4 sm:p-5">
+          {children}
+        </div>
       </div>
     </div>
   );
@@ -724,7 +731,7 @@ export function OverviewSkeleton() {
 export function AdminShellSkeleton() {
   return (
     <div
-      className="flex min-h-screen bg-stone-100"
+      className="admin-theme flex min-h-screen bg-stone-100"
       role="status"
       aria-label="Memuat Dashboard Administrasi RisTI"
     >

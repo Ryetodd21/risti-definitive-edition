@@ -114,7 +114,7 @@ export default function PublicAbsenQrPage({
   return (
     <main
       id="main-content"
-      className="min-h-screen bg-stone-100 px-4 py-8 sm:py-14 flex items-center justify-center"
+      className="admin-theme min-h-screen bg-stone-100 px-4 py-8 sm:py-14 flex items-center justify-center"
     >
       <div className="w-full max-w-md space-y-4">
         <div className={`${CARD_CLASS} overflow-hidden shadow-md`}>

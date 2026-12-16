@@ -919,7 +919,7 @@ export function SekumPersuratanTab({
           />
         ) : (
           <div className={`${CARD_CLASS} overflow-hidden`}>
-            <div className="overflow-x-auto">
+            <div className="admin-table-scroll">
               <table className="min-w-full divide-y divide-stone-200 text-left text-sm sm:text-[15px]">
                 <thead className="bg-stone-50 text-xs sm:text-[13px] font-bold text-stone-700 uppercase">
                   <tr>
@@ -1032,7 +1032,7 @@ export function SekumPersuratanTab({
           />
         ) : (
           <div className={`${CARD_CLASS} overflow-hidden`}>
-            <div className="overflow-x-auto">
+            <div className="admin-table-scroll">
               <table className="min-w-full divide-y divide-stone-200 text-left text-sm sm:text-[15px]">
                 <thead className="bg-stone-50 text-xs sm:text-[13px] font-bold text-stone-700 uppercase">
                   <tr>
@@ -1411,7 +1411,7 @@ export function SekumPersuratanTab({
                   Belum ada disposisi untuk surat masuk ini.
                 </p>
               ) : (
-                <div className="max-h-52 space-y-2 overflow-y-auto pr-1">
+                <div className="admin-scroll max-h-52 space-y-2 overflow-y-auto pr-1.5">
                   {disposisiList.map((d) => (
                     <div
                       key={d.id}
@@ -1849,7 +1849,7 @@ export function SekumPersuratanTab({
 
             <div>
               <p className={LABEL_CLASS}>Pratinjau Hasil Naskah</p>
-              <div className="max-h-44 overflow-y-auto rounded-xl border border-stone-200 bg-stone-50 p-3 text-xs sm:text-sm whitespace-pre-line text-stone-800">
+              <div className="admin-scroll max-h-44 overflow-y-auto rounded-xl border border-stone-200 bg-stone-50 p-3 text-xs sm:text-sm whitespace-pre-line text-stone-800">
                 {liveRenderedPreview}
               </div>
             </div>

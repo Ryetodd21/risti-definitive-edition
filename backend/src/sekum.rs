@@ -2237,4 +2237,38 @@ mod tests {
         let (st_404, _) = read_json(app.oneshot(bad_req).await.unwrap()).await;
         assert_eq!(st_404, StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn flattened_pagination_and_id_queries_accept_numeric_query_strings() {
+        let state = AppState::new(crate::data::build_catalog());
+        let app = crate::routes::build_router(state, &["http://localhost:3005".to_string()]);
+        let token = login_admin(&app).await;
+
+        let endpoints = [
+            "/api/admin/proker?limit=100&offset=0",
+            "/api/admin/kegiatan?limit=100&proker_id=1&status=rencana",
+            "/api/admin/surat-masuk?limit=100&status=baru",
+            "/api/admin/surat-keluar?limit=100",
+            "/api/admin/template-surat?limit=100",
+            "/api/admin/inventaris?limit=100",
+            "/api/admin/pedoman?limit=100",
+            "/api/admin/kas?limit=100&proker_id=1",
+            "/api/admin/arsip?limit=100&proker_id=1",
+            "/api/admin/spj?limit=100&proker_id=1",
+            "/api/admin/pengurus?limit=100&divisi_id=1&jabatan_id=1",
+            "/api/admin/artikel?limit=100&published=true",
+            "/api/admin/pendaftar?limit=100",
+        ];
+
+        for path in endpoints {
+            let (st, body) = read_json(
+                app.clone()
+                    .oneshot(authed("GET", path, &token, ""))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "expected 200 OK for {path}, got {st}: {body}");
+        }
+    }
 }

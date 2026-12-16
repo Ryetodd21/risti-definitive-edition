@@ -38,6 +38,29 @@ function validateUploadMeta(
   return null;
 }
 
+function resolveSidebarItemByCursorY(
+  cursorY: number,
+  boxes: Array<{ id: string; top: number; bottom: number }>,
+  viewportHeight = 800,
+): { id: string; flyoutTop: number } | null {
+  let nearest: { id: string; top: number; bottom: number } | null = null;
+  let minDist = 18;
+  for (const b of boxes) {
+    const dist = cursorY < b.top ? b.top - cursorY : cursorY > b.bottom ? cursorY - b.bottom : 0;
+    if (dist <= minDist) {
+      minDist = dist;
+      nearest = b;
+    }
+  }
+  if (!nearest) return null;
+  const maxTop = Math.max(24, viewportHeight - 104);
+  const flyoutTop = Math.min(
+    maxTop,
+    Math.max(12, Math.round(nearest.top + (nearest.bottom - nearest.top) / 2 - 36)),
+  );
+  return { id: nearest.id, flyoutTop };
+}
+
 test("extractTemplateVariables matches backend sekum.rs deduplication and trimming", () => {
   const body =
     "Yth. {{ penerima }}, kegiatan {{nama_kegiatan}} pada {{ hari_tanggal }} bersama {{penerima}}.";
@@ -56,7 +79,21 @@ test("Client file security guard rejects empty, oversized, and disallowed extens
   assert.equal(validateUploadMeta("script.exe", 1024), "bad_ext");
 });
 
-test("Admin & QR Absen UI source files contain zero CSS gradients", () => {
+test("Collapsed desktop sidebar cursor-Y detector resolves exact and gap-adjacent menu items & clamps viewport", () => {
+  const boxes = [
+    { id: "ringkasan", top: 120, bottom: 164 },
+    { id: "proker-kegiatan", top: 170, bottom: 214 },
+    { id: "acct-logout", top: 750, bottom: 790 },
+  ];
+  assert.equal(resolveSidebarItemByCursorY(140, boxes)?.id, "ringkasan");
+  assert.equal(resolveSidebarItemByCursorY(168, boxes)?.id, "proker-kegiatan");
+  assert.equal(resolveSidebarItemByCursorY(400, boxes), null);
+  const bottomClamped = resolveSidebarItemByCursorY(770, boxes, 800);
+  assert.equal(bottomClamped?.id, "acct-logout");
+  assert.equal(bottomClamped?.flyoutTop, 696);
+});
+
+test("Admin & QR Absen UI source files and admin CSS contain zero gradients", () => {
   const root = process.cwd();
   const files = [
     "src/app/admin/page.tsx",
@@ -67,11 +104,12 @@ test("Admin & QR Absen UI source files contain zero CSS gradients", () => {
     "src/components/admin/SekumPersuratanTab.tsx",
     "src/components/admin/SekumAbsensiTab.tsx",
     "src/components/admin/SekumInventarisPedomanTab.tsx",
+    "src/app/globals.css",
   ];
   for (const rel of files) {
     const src = fs.readFileSync(path.join(root, rel), "utf8");
     assert.equal(
-      /bg-gradient-|bg-linear-|bg-radial-/.test(src),
+      /bg-gradient-|bg-linear-|bg-radial-|linear-gradient|radial-gradient/.test(src),
       false,
       `Gradient found in ${rel}`,
     );

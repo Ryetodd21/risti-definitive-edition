@@ -572,7 +572,7 @@ export function SekumAbsensiTab({
                     Belum ada peserta tercatat pada kegiatan ini.
                   </div>
                 ) : (
-                  <div className="max-h-[440px] divide-y divide-stone-200 overflow-y-auto">
+                  <div className="admin-scroll max-h-[440px] divide-y divide-stone-200 overflow-y-auto">
                     {filteredAbsen.map((row) => (
                       <div
                         key={row.id}
