@@ -1,237 +1,918 @@
 "use client";
 
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import type { IconDefinition } from "@fortawesome/free-solid-svg-icons";
+import {
+  faArrowLeft,
+  faBars,
+  faBoxesStacked,
+  faBriefcase,
+  faBuildingColumns,
+  faChevronRight,
+  faClipboardCheck,
+  faEnvelope,
+  faEnvelopeOpenText,
+  faEye,
+  faEyeSlash,
+  faGaugeHigh,
+  faGraduationCap,
+  faHouse,
+  faKey,
+  faLock,
+  faRightFromBracket,
+  faRightToBracket,
+  faSackDollar,
+  faShieldHalved,
+  faSpinner,
+  faUserShield,
+  faXmark,
+} from "@fortawesome/free-solid-svg-icons";
+import {
+  changeAdminPassword,
+  getAdminMe,
+  loadAdminSession,
+  loginAccount,
+  logoutAccount,
+  saveAdminSession,
+} from "@/lib/api";
+import type { AuthSession } from "@/lib/types";
+import {
+  AdminShellSkeleton,
+  BTN_MAROON,
+  BTN_SECONDARY,
+  CARD_CLASS,
+  ConfirmDialog,
+  FaIcon,
+  FeedbackBanner,
+  type FeedbackMessage,
+  INPUT_CLASS,
+  LABEL_CLASS,
+  ModalDialog,
+  clearAdminCache,
+  extractErrorMessage,
+} from "@/components/admin/AdminUI";
+import { SekumOverviewTab, type SekumTabKey } from "@/components/admin/SekumOverviewTab";
+import { SekumProkerKegiatanTab } from "@/components/admin/SekumProkerKegiatanTab";
+import {
+  type PersuratanSubTab,
+  SekumPersuratanTab,
+} from "@/components/admin/SekumPersuratanTab";
+import { SekumAbsensiTab } from "@/components/admin/SekumAbsensiTab";
+import { SekumInventarisPedomanTab } from "@/components/admin/SekumInventarisPedomanTab";
 
-type Role = "admin" | "sekum" | "bendum" | "ketua" | "anggota";
-type Session = { token: string; user: { id: number; name: string; email: string; role: Role; active: boolean } };
-type ApiResult = { status: number; body: string; contentType: string };
-type Operation = {
-  title: string;
-  method?: string;
-  path: string;
-  body?: string;
-  finance?: boolean;
-  admin?: boolean;
-  write?: boolean;
-  download?: boolean;
-};
-type Module = { name: string; finance?: boolean; admin?: boolean; operations: Operation[] };
+type WorkspaceTab = SekumTabKey | "bendum-placeholder";
 
-const modules: Module[] = [
-  { name: "Ringkasan", operations: [
-    { title: "Profil login", path: "/auth/me" },
-    { title: "Dashboard", path: "/dashboard" },
-    { title: "Kalender bulan ini", path: `/dashboard/kalender?bulan=${new Date().toISOString().slice(0, 7)}` },
-    { title: "Jadwal", path: "/jadwal" },
-    { title: "Program kerja", path: "/proker" },
-    { title: "Kegiatan", path: "/kegiatan" },
-  ] },
-  { name: "Surat & template", operations: [
-    { title: "Surat masuk", path: "/surat-masuk" },
-    { title: "Tambah surat masuk", method: "POST", path: "/surat-masuk", write: true, body: '{\n  "tanggal_terima": "2026-12-07",\n  "tanggal_surat": "2026-12-07",\n  "pengirim": "Pengirim contoh",\n  "perihal": "Uji fungsi",\n  "klasifikasi": "umum",\n  "isi": "Surat untuk pengujian",\n  "status": "baru"\n}' },
-    { title: "Surat keluar", path: "/surat-keluar" },
-    { title: "Nomor surat berikutnya", path: "/surat/nomor-berikutnya?jenis=keluar&tanggal=2026-12-07" },
-    { title: "Template surat", path: "/template-surat" },
-  ] },
-  { name: "Absensi & QR", operations: [
-    { title: "Daftar kegiatan untuk ID", path: "/kegiatan" },
-    { title: "Rekap absensi (ganti {id})", path: "/kegiatan/{id}/absen/rekap" },
-    { title: "QR aktif (ganti {id})", path: "/kegiatan/{id}/absen/qr" },
-    { title: "Buat QR (ganti {id})", method: "POST", path: "/kegiatan/{id}/absen/qr", write: true, body: '{\n  "tutup_setelah_jam": 2,\n  "regenerate": false\n}' },
-    { title: "Unduh QR SVG (ganti {id})", path: "/kegiatan/{id}/absen/qr.svg", download: true },
-  ] },
-  { name: "Inventaris & pedoman", operations: [
-    { title: "Inventaris", path: "/inventaris" },
-    { title: "Tambah inventaris", method: "POST", path: "/inventaris", write: true, body: '{\n  "kode": "TEST-001",\n  "nama": "Barang uji",\n  "kategori": "peralatan",\n  "jumlah": 1,\n  "kondisi": "baik",\n  "lokasi": "Sekretariat",\n  "tanggal_perolehan": "2026-12-07",\n  "sumber_dana": "uji"\n}' },
-    { title: "Pedoman", path: "/pedoman" },
-  ] },
-  { name: "Kas & RAB", finance: true, operations: [
-    { title: "Saldo kas", path: "/kas/saldo", finance: true },
-    { title: "Transaksi kas", path: "/kas", finance: true },
-    { title: "Tambah transaksi kas", method: "POST", path: "/kas", finance: true, write: true, body: '{\n  "tanggal": "2026-12-07",\n  "jenis": "masuk",\n  "jumlah": 1000,\n  "kategori": "uji",\n  "keterangan": "Transaksi uji fungsi"\n}' },
-    { title: "RAB per proker (ganti {id})", path: "/proker/{id}/rab", finance: true },
-    { title: "Buat RAB (ganti {id})", method: "POST", path: "/proker/{id}/rab", finance: true, write: true, body: '{\n  "judul": "RAB uji fungsi",\n  "catatan": "Data uji"\n}' },
-  ] },
-  { name: "OFA", finance: true, operations: [
-    { title: "Rekap OFA", path: "/ofa/rekap", finance: true },
-    { title: "Pemasukan OFA", path: "/ofa/pemasukan", finance: true },
-    { title: "Tambah pemasukan OFA", method: "POST", path: "/ofa/pemasukan", finance: true, write: true, body: '{\n  "tanggal": "2026-12-07",\n  "sumber": "Uji fungsi",\n  "jumlah": 1000,\n  "keterangan": "Data uji"\n}' },
-    { title: "Pembagian OFA", path: "/ofa/pembagian", finance: true },
-    { title: "Preset aturan OFA", path: "/ofa/aturan", finance: true },
-  ] },
-  { name: "SPJ & laporan", finance: true, operations: [
-    { title: "Daftar SPJ", path: "/spj", finance: true },
-    { title: "Laporan bendahara", path: "/laporan/bendahara", finance: true },
-    { title: "Laporan CSV", path: "/laporan/bendahara?format=csv", finance: true, download: true },
-  ] },
-  { name: "Akun & pengaturan", admin: true, operations: [
-    { title: "Daftar pengguna", path: "/users", admin: true },
-    { title: "Daftar inquiry", path: "/inquiries", admin: true },
-  ] },
-];
-
-async function callApi(path: string, method: string, token: string, body?: string): Promise<ApiResult> {
-  const response = await fetch(`/api/admin${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body }),
-    cache: "no-store",
-  });
-  const contentType = response.headers.get("content-type") || "";
-  const text = await response.text();
-  if (response.status === 401) window.dispatchEvent(new Event("admin-session-expired"));
-  return { status: response.status, contentType, body: text };
+interface NavItem {
+  key: WorkspaceTab;
+  label: string;
+  shortDesc: string;
+  shortcutLabel: string;
+  icon: IconDefinition;
 }
 
-export default function AdminPage() {
-  const [session, setSession] = useState<Session | null>(null);
+const SEKUM_NAV_ITEMS: NavItem[] = [
+  {
+    key: "ringkasan",
+    label: "Ringkasan & Kalender",
+    shortDesc: "KPI & jadwal bulanan",
+    shortcutLabel: "Alt+1",
+    icon: faGaugeHigh,
+  },
+  {
+    key: "proker-kegiatan",
+    label: "Proker & Kegiatan",
+    shortDesc: "Perencanaan & jadwal",
+    shortcutLabel: "Alt+2",
+    icon: faBriefcase,
+  },
+  {
+    key: "persuratan",
+    label: "Persuratan & Template",
+    shortDesc: "Masuk, keluar, disposisi",
+    shortcutLabel: "Alt+3",
+    icon: faEnvelopeOpenText,
+  },
+  {
+    key: "absensi",
+    label: "Absensi & QR",
+    shortDesc: "Presensi & rekap CSV",
+    shortcutLabel: "Alt+4",
+    icon: faClipboardCheck,
+  },
+  {
+    key: "inventaris-pedoman",
+    label: "Inventaris & Pedoman",
+    shortDesc: "Stok aset & versi SOP",
+    shortcutLabel: "Alt+5",
+    icon: faBoxesStacked,
+  },
+];
+
+const ROLE_LABELS: Record<string, string> = {
+  admin: "Administrator Utama",
+  sekum: "Sekretaris Umum",
+  bendum: "Bendahara Umum",
+  ketua: "Ketua Umum",
+  anggota: "Pengurus Internal",
+};
+
+// Security policy: auto-lock and revoke active session after 30 minutes idle.
+const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+export default function AdminDashboardPage() {
+  const [hydrating, setHydrating] = useState(true);
+  const [session, setSession] = useState<AuthSession | null>(null);
+
+  // Login form state
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [selected, setSelected] = useState("Ringkasan");
-  const [result, setResult] = useState<ApiResult | null>(null);
-  const [operation, setOperation] = useState<Operation | null>(null);
-  const [path, setPath] = useState("");
-  const [jsonBody, setJsonBody] = useState("");
-  const [rawMode, setRawMode] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState<FeedbackMessage | null>(null);
 
-  const availableModules = useMemo(() => modules.filter((module) =>
-    (!module.finance || ["admin", "bendum", "ketua"].includes(session?.user.role || "")) &&
-    (!module.admin || session?.user.role === "admin")), [session]);
+  // Workspace navigation & cross-module state
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("ringkasan");
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [targetKegiatanId, setTargetKegiatanId] = useState<number | null>(null);
+  const [persuratanSubTab, setPersuratanSubTab] = useState<PersuratanSubTab>("masuk");
 
-  async function login(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const response = await fetch("/api/admin/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-        cache: "no-store",
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || `Login gagal (${response.status})`);
-      setSession({ token: payload.token, user: payload.user });
-      setPassword("");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Login gagal");
-    } finally {
-      setBusy(false);
+  // Logout confirmation & Password Change Modal
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [pwdBusy, setPwdBusy] = useState(false);
+  const [globalFeedback, setGlobalFeedback] = useState<FeedbackMessage | null>(null);
+
+  // Verify persisted session on mount
+  useEffect(() => {
+    let active = true;
+    async function verifyStoredSession() {
+      await Promise.resolve();
+      const stored = loadAdminSession();
+      if (!stored) {
+        if (active) setHydrating(false);
+        return;
+      }
+      if (stored.expires_at && stored.expires_at * 1000 <= Date.now()) {
+        clearAdminCache();
+        saveAdminSession(null);
+        if (active) setHydrating(false);
+        return;
+      }
+      try {
+        const me = await getAdminMe(stored.token);
+        if (!active) return;
+        const verified: AuthSession = { ...stored, user: me };
+        saveAdminSession(verified);
+        setSession(verified);
+      } catch {
+        if (!active) return;
+        clearAdminCache();
+        saveAdminSession(null);
+        setSession(null);
+      } finally {
+        if (active) setHydrating(false);
+      }
     }
-  }
+    void verifyStoredSession();
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  async function run(operationToRun: Operation, customPath = operationToRun.path, customBody = operationToRun.body) {
-    if (!session) return;
-    setBusy(true);
-    setError("");
-    setOperation(operationToRun);
-    setPath(customPath);
-    setJsonBody(customBody || "");
-    try {
-      const response = await callApi(customPath, operationToRun.method || "GET", session.token, customBody);
-      setResult(response);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Permintaan gagal");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function runCustom(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!session || !operation) return;
-    const body = jsonBody;
-    if (operation.write && body.trim()) {
-      try { JSON.parse(body); } catch { setError("Body harus JSON yang valid."); return; }
-    }
-    await run({ ...operation, method: operation.method || "GET" }, path, body || undefined);
-  }
-
-  async function logout() {
-    if (session) {
-      try { await callApi("/auth/logout", "POST", session.token); } catch { /* local logout still clears the token */ }
-    }
+  const handleUnauthorized = useCallback(() => {
+    clearAdminCache();
+    saveAdminSession(null);
     setSession(null);
-    setResult(null);
-    setOperation(null);
+    setAuthFeedback({
+      kind: "warning",
+      text: "Sesi login Anda telah berakhir. Silakan masuk kembali.",
+    });
+  }, []);
+
+  // Security: 30-minute idle auto-logout + HCI Alt+1..5 module accelerators
+  useEffect(() => {
+    if (!session) return;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastReset = 0;
+
+    function triggerIdleLock() {
+      const tokenToRevoke = session?.token;
+      clearAdminCache();
+      saveAdminSession(null);
+      setSession(null);
+      setMobileSidebarOpen(false);
+      setAuthFeedback({
+        kind: "warning",
+        text: "Sesi dikunci otomatis karena tidak ada aktivitas selama 30 menit demi keamanan data.",
+      });
+      if (tokenToRevoke) {
+        void logoutAccount(tokenToRevoke).catch(() => undefined);
+      }
+    }
+
+    function resetIdleTimer() {
+      const now = Date.now();
+      if (now - lastReset < 2000 && idleTimer) return;
+      lastReset = now;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(triggerIdleLock, IDLE_TIMEOUT_MS);
+    }
+
+    function onShortcutKey(e: KeyboardEvent) {
+      resetIdleTimer();
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const idx = Number(e.key) - 1;
+        if (idx >= 0 && idx < SEKUM_NAV_ITEMS.length) {
+          e.preventDefault();
+          setActiveTab(SEKUM_NAV_ITEMS[idx].key);
+          setMobileSidebarOpen(false);
+        }
+      }
+    }
+
+    resetIdleTimer();
+    window.addEventListener("pointerdown", resetIdleTimer, { passive: true });
+    window.addEventListener("keydown", onShortcutKey);
+    window.addEventListener("touchstart", resetIdleTimer, { passive: true });
+
+    return () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      window.removeEventListener("pointerdown", resetIdleTimer);
+      window.removeEventListener("keydown", onShortcutKey);
+      window.removeEventListener("touchstart", resetIdleTimer);
+    };
+  }, [session]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginBusy(true);
+    setAuthFeedback(null);
+    try {
+      clearAdminCache();
+      const auth = await loginAccount(email.trim(), password);
+      if (auth.user.role === "pendaftar") {
+        await logoutAccount(auth.token).catch(() => undefined);
+        setAuthFeedback({
+          kind: "error",
+          text: "Akun pendaftar tidak memiliki akses ke Dashboard Pengurus Internal.",
+        });
+        return;
+      }
+      saveAdminSession(auth);
+      setSession(auth);
+      setPassword("");
+      setActiveTab("ringkasan");
+    } catch (err) {
+      setAuthFeedback({
+        kind: "error",
+        text: extractErrorMessage(err, "Email atau kata sandi tidak sesuai."),
+      });
+    } finally {
+      setLoginBusy(false);
+    }
   }
 
-  if (!session) return (
-    <main id="main-content" className="min-h-screen bg-[var(--saic-paper)] px-5 py-16">
-      <section className="mx-auto max-w-lg border-2 border-black bg-white p-8 shadow-[8px_8px_0_#00A1CA]">
-        <p className="eyebrow-bar text-[var(--saic-cyan)]">RisTI · Functional test</p>
-        <h1 className="mt-4 font-display text-4xl font-extrabold uppercase">Admin console</h1>
-        <p className="mt-3 text-sm text-[var(--saic-slate)]">Login untuk menguji endpoint Sekum dan Bendum. Token hanya disimpan selama halaman ini terbuka.</p>
-        <form className="mt-8 grid gap-4" onSubmit={login}>
-          <label className="grid gap-1 text-sm font-bold">Email<input required type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} className="border border-black/30 px-3 py-2 font-normal" /></label>
-          <label className="grid gap-1 text-sm font-bold">Password<input required type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} className="border border-black/30 px-3 py-2 font-normal" /></label>
-          {error && <p role="alert" className="text-sm font-bold text-[var(--saic-vermilion)]">{error}</p>}
-          <button disabled={busy} className="border-2 border-black bg-[var(--saic-yellow)] px-4 py-3 text-sm font-extrabold uppercase disabled:opacity-50">{busy ? "Memproses…" : "Login"}</button>
-        </form>
-        <Link href="/" className="mt-6 inline-block text-sm underline">Kembali ke website</Link>
-      </section>
-    </main>
-  );
+  async function executeLogout() {
+    const current = session;
+    setLogoutConfirmOpen(false);
+    clearAdminCache();
+    saveAdminSession(null);
+    setSession(null);
+    setMobileSidebarOpen(false);
+    if (current) {
+      await logoutAccount(current.token).catch(() => undefined);
+    }
+  }
 
-  const currentModule = availableModules.find((module) => module.name === selected) || availableModules[0];
-  const visibleOperations = currentModule?.operations.filter((item) =>
-    (!item.finance || ["admin", "bendum", "ketua"].includes(session.user.role)) &&
-    (!item.admin || session.user.role === "admin")) || [];
-  const output = result ? (() => {
-    try { return JSON.stringify(JSON.parse(result.body), null, 2); } catch { return result.body; }
-  })() : "Belum ada hasil. Pilih operasi untuk memanggil backend.";
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!session) return;
+    if (newPassword !== confirmNewPassword) {
+      setGlobalFeedback({
+        kind: "error",
+        text: "Konfirmasi kata sandi baru tidak cocok.",
+      });
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setGlobalFeedback({
+        kind: "warning",
+        text: "Kata sandi baru harus berbeda dari kata sandi saat ini.",
+      });
+      return;
+    }
+    setPwdBusy(true);
+    setGlobalFeedback(null);
+    try {
+      await changeAdminPassword(session.token, currentPassword, newPassword);
+      setPwdModalOpen(false);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      clearAdminCache();
+      saveAdminSession(null);
+      setSession(null);
+      setAuthFeedback({
+        kind: "success",
+        text: "Kata sandi berhasil diperbarui. Seluruh sesi lama dicabut, silakan masuk kembali.",
+      });
+    } catch (err) {
+      setGlobalFeedback({ kind: "error", text: extractErrorMessage(err) });
+    } finally {
+      setPwdBusy(false);
+    }
+  }
 
-  return (
-    <main id="main-content" className="min-h-screen bg-[var(--saic-paper)]">
-      <header className="border-b-2 border-black bg-white px-5 py-5 sm:px-8">
-        <div className="mx-auto flex max-w-[1500px] flex-wrap items-center justify-between gap-4">
-          <div><p className="eyebrow-bar text-[var(--saic-cyan)]">RisTI · Functional test</p><h1 className="mt-2 font-display text-3xl font-extrabold uppercase">Admin console</h1></div>
-          <div className="flex flex-wrap items-center gap-4 text-sm">
-            {session.user.role === "admin" && (
-              <Link
-                href="/elearning/studio"
-                className="border-2 border-black bg-[var(--saic-yellow)] px-4 py-2 font-bold uppercase hover:bg-black hover:text-white"
-              >
-                Studio E-Learning
-              </Link>
-            )}
-            <span><b>{session.user.name}</b> · {session.user.role}</span>
-            <button onClick={logout} className="border-2 border-black px-4 py-2 font-bold uppercase">Keluar</button>
+  function handleNavigateSekum(
+    tab: SekumTabKey,
+    options?: { kegiatanId?: number; subTab?: string },
+  ) {
+    if (options?.kegiatanId !== undefined) {
+      setTargetKegiatanId(options.kegiatanId);
+    }
+    if (
+      options?.subTab === "masuk" ||
+      options?.subTab === "keluar" ||
+      options?.subTab === "template"
+    ) {
+      setPersuratanSubTab(options.subTab);
+    }
+    setActiveTab(tab);
+    setMobileSidebarOpen(false);
+  }
+
+  // 1. Flat Solid Skeleton while verifying session
+  if (hydrating) {
+    return <AdminShellSkeleton />;
+  }
+
+  // 2. Flat Solid Maroon Red Login Screen (0 Gradients)
+  if (!session) {
+    return (
+      <main
+        id="main-content"
+        className="min-h-screen bg-stone-100 px-4 py-10 flex items-center justify-center"
+      >
+        <div className="w-full max-w-md">
+          <div className={`${CARD_CLASS} overflow-hidden shadow-md`}>
+            <div className="border-b border-red-950 bg-red-900 px-6 py-6 text-white">
+              <div className="flex items-center gap-3">
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-950 text-red-50">
+                  <FaIcon icon={faShieldHalved} className="h-5 w-5" />
+                </span>
+                <div>
+                  <p className="text-xs font-semibold tracking-wider text-red-200 uppercase">
+                    Sistem Informasi Internal RisTI
+                  </p>
+                  <h1 className="text-lg sm:text-xl font-bold">
+                    Dashboard Administrasi & Pengurus
+                  </h1>
+                </div>
+              </div>
+              <p className="mt-3 text-xs sm:text-[13px] leading-relaxed text-red-100">
+                Masuk dengan akun pengurus internal. Token sesi diamankan di memori tab aktif dan
+                dikunci otomatis saat tidak digunakan.
+              </p>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <FeedbackBanner
+                feedback={authFeedback}
+                onDismiss={() => setAuthFeedback(null)}
+              />
+
+              <form onSubmit={handleLogin} className="space-y-4">
+                <div>
+                  <label htmlFor="admin-login-email" className={LABEL_CLASS}>
+                    Email Pengurus
+                  </label>
+                  <div className="relative">
+                    <FaIcon
+                      icon={faEnvelope}
+                      className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-stone-400"
+                    />
+                    <input
+                      id="admin-login-email"
+                      required
+                      autoFocus
+                      type="email"
+                      autoComplete="username"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="sekum@risti.local"
+                      className={`${INPUT_CLASS} pl-10`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="admin-login-password" className={LABEL_CLASS}>
+                    Kata Sandi
+                  </label>
+                  <div className="relative">
+                    <FaIcon
+                      icon={faLock}
+                      className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-stone-400"
+                    />
+                    <input
+                      id="admin-login-password"
+                      required
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Masukkan kata sandi..."
+                      className={`${INPUT_CLASS} pl-10 pr-10`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "Sembunyikan sandi" : "Tampilkan sandi"}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-stone-500 hover:bg-stone-100 hover:text-red-900"
+                    >
+                      <FaIcon icon={showPassword ? faEyeSlash : faEye} className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loginBusy}
+                  className={`${BTN_MAROON} w-full`}
+                >
+                  {loginBusy ? (
+                    <FaIcon icon={faSpinner} spin className="h-4 w-4" />
+                  ) : (
+                    <FaIcon icon={faRightToBracket} className="h-4 w-4" />
+                  )}
+                  {loginBusy ? "Memverifikasi Akun..." : "Masuk ke Dashboard"}
+                </button>
+              </form>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-4 text-xs sm:text-[13px]">
+                <Link
+                  href="/"
+                  className="inline-flex items-center gap-1.5 font-semibold text-stone-600 hover:text-red-900"
+                >
+                  <FaIcon icon={faArrowLeft} className="h-3.5 w-3.5" />
+                  Beranda Publik
+                </Link>
+                <Link
+                  href="/elearning"
+                  className="inline-flex items-center gap-1.5 font-semibold text-red-900 hover:underline"
+                >
+                  <FaIcon icon={faGraduationCap} className="h-3.5 w-3.5" />
+                  Portal E-Learning
+                </Link>
+              </div>
+            </div>
           </div>
         </div>
-      </header>
-      <div className="mx-auto grid max-w-[1500px] gap-6 px-5 py-6 lg:grid-cols-[240px_minmax(300px,1fr)_minmax(320px,1fr)] sm:px-8">
-        <nav aria-label="Modul admin" className="flex gap-2 overflow-auto lg:flex-col">
-          {availableModules.map((module) => <button key={module.name} onClick={() => { setSelected(module.name); setOperation(null); }} aria-current={selected === module.name ? "page" : undefined} className={`shrink-0 border-2 border-black px-3 py-2 text-left text-sm font-bold uppercase ${selected === module.name ? "bg-[var(--saic-yellow)]" : "bg-white"}`}>{module.name}</button>)}
-        </nav>
-        <section className="min-w-0 border-2 border-black bg-white p-5">
-          <p className="eyebrow-bar text-[var(--saic-cyan)]">Modul</p><h2 className="mt-2 font-display text-2xl font-extrabold uppercase">{currentModule?.name}</h2>
-          <div className="mt-5 grid gap-2 sm:grid-cols-2">
-            {visibleOperations.map((item) => <button key={`${item.method || "GET"}-${item.path}-${item.title}`} disabled={busy} onClick={() => { setRawMode(false); void run(item); }} className="border border-black/30 px-3 py-3 text-left text-sm font-semibold hover:bg-[var(--saic-muted)] disabled:opacity-50"><span className="mr-2 inline-block min-w-12 text-xs font-extrabold text-[var(--saic-cyan)]">{item.method || "GET"}</span>{item.title}</button>)}
+      </main>
+    );
+  }
+
+  // 3. Authenticated Flat Maroon Red Dashboard Shell
+  const userRole = session.user.role;
+  const canWriteSekum = userRole === "admin" || userRole === "sekum";
+  const canSeeFinance = userRole === "admin" || userRole === "bendum" || userRole === "ketua";
+  const activeNavMeta = SEKUM_NAV_ITEMS.find((n) => n.key === activeTab);
+
+  const sidebarContent = (
+    <div className="flex h-full flex-col bg-red-950 text-red-50">
+      {/* Brand Header */}
+      <div className="flex items-center justify-between border-b border-red-900 px-4 py-4">
+        <div className="flex items-center gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-900 text-white border border-red-800">
+            <FaIcon icon={faBuildingColumns} className="h-5 w-5" />
+          </span>
+          <div>
+            <p className="text-sm sm:text-base font-extrabold tracking-tight text-white">
+              RisTI Admin
+            </p>
+            <p className="text-xs text-red-200">Panel Pengurus Inti</p>
           </div>
-          <p className="mt-5 border-t border-black/15 pt-4 text-xs leading-relaxed text-[var(--saic-slate)]">Placeholder <code>{"{id}"}</code> harus diganti dengan ID dari hasil API. Mutasi mengubah database aktif, jadi uji dengan database lokal/sekali pakai.</p>
-          <button onClick={() => { setRawMode(true); setOperation({ title: "Request manual", method: "GET", path: "/dashboard" }); setPath("/dashboard"); setJsonBody(""); }} className="mt-3 text-sm font-bold underline">Request manual</button>
-        </section>
-        <section className="min-w-0 border-2 border-black bg-white p-5">
-          <p className="eyebrow-bar text-[var(--saic-cyan)]">Request & respons</p><h2 className="mt-2 font-display text-2xl font-extrabold uppercase">{operation?.title || "Pilih operasi"}</h2>
-          {(operation || rawMode) && <form className="mt-5 grid gap-3" onSubmit={runCustom}>
-            <label className="grid gap-1 text-xs font-bold uppercase">Method<select value={operation?.method || "GET"} onChange={(event) => setOperation((old) => old ? { ...old, method: event.target.value, write: event.target.value !== "GET" } : old)} className="border border-black/30 px-3 py-2 text-sm font-normal"><option>GET</option><option>POST</option><option>PATCH</option><option>DELETE</option></select></label>
-            <label className="grid gap-1 text-xs font-bold uppercase">Path<input required value={path} onChange={(event) => setPath(event.target.value)} className="border border-black/30 px-3 py-2 font-mono text-sm font-normal" /><span className="normal-case font-normal">Prefix tetap: <code>/api/admin</code></span></label>
-            {(operation?.write || ["POST", "PATCH", "PUT"].includes(operation?.method || "")) && <label className="grid gap-1 text-xs font-bold uppercase">JSON body<textarea rows={10} value={jsonBody} onChange={(event) => setJsonBody(event.target.value)} spellCheck={false} className="border border-black/30 px-3 py-2 font-mono text-xs font-normal" /></label>}
-            <button disabled={busy} className="border-2 border-black bg-[var(--saic-cyan)] px-4 py-3 text-sm font-extrabold uppercase text-white disabled:opacity-50">{busy ? "Memproses…" : "Kirim request"}</button>
-          </form>}
-          {error && <p role="alert" className="mt-4 text-sm font-bold text-[var(--saic-vermilion)]">{error}</p>}
-          <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-black/15 pt-4 text-sm"><b>HTTP {result?.status ?? "—"}</b>{result?.contentType && <span className="text-xs text-[var(--saic-slate)]">{result.contentType}</span>}{result?.status === 401 && <span className="font-bold text-[var(--saic-vermilion)]">Sesi berakhir, silakan login ulang.</span>}</div>
-          <pre className="mt-3 max-h-[50vh] overflow-auto border border-black/20 bg-[var(--saic-paper)] p-3 text-xs leading-relaxed whitespace-pre-wrap break-all">{output}</pre>
-          {result && result.contentType.includes("image/svg+xml") && <iframe title="Pratinjau QR absen" srcDoc={result.body} className="mt-3 h-72 w-full border border-black/20" />}
-        </section>
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileSidebarOpen(false)}
+          aria-label="Tutup menu navigasi"
+          className="rounded-lg p-2 text-red-200 hover:bg-red-900 lg:hidden"
+        >
+          <FaIcon icon={faXmark} className="h-4 w-4" />
+        </button>
       </div>
-    </main>
+
+      {/* Navigation List */}
+      <nav aria-label="Menu Utama Dashboard" className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+        <div>
+          <p className="px-2.5 pb-2 text-[11px] font-bold tracking-wider text-red-300 uppercase">
+            Sekretaris Umum (Sekum)
+          </p>
+          <div className="space-y-1">
+            {SEKUM_NAV_ITEMS.map((item) => {
+              const active = activeTab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => {
+                    setActiveTab(item.key);
+                    setMobileSidebarOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
+                    active
+                      ? "bg-red-800 text-white border border-red-700"
+                      : "border border-transparent text-red-100 hover:bg-red-900 hover:text-white"
+                  }`}
+                >
+                  <span
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
+                      active ? "bg-red-950 text-white" : "bg-red-900 text-red-200"
+                    }`}
+                  >
+                    <FaIcon icon={item.icon} className="h-4 w-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-1">
+                      <span className="truncate text-sm font-bold leading-tight">
+                        {item.label}
+                      </span>
+                      <span className="hidden xl:inline-block rounded bg-red-950/80 px-1.5 py-0.5 font-mono text-[10px] text-red-200">
+                        {item.shortcutLabel}
+                      </span>
+                    </span>
+                    <span className="block truncate text-xs text-red-200">
+                      {item.shortDesc}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {canSeeFinance ? (
+          <div>
+            <p className="px-2.5 pb-2 text-[11px] font-bold tracking-wider text-red-300 uppercase">
+              Bendahara Umum (Bendum)
+            </p>
+            <button
+              type="button"
+              aria-current={activeTab === "bendum-placeholder" ? "page" : undefined}
+              onClick={() => {
+                setActiveTab("bendum-placeholder");
+                setMobileSidebarOpen(false);
+              }}
+              className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
+                activeTab === "bendum-placeholder"
+                  ? "bg-red-800 text-white border border-red-700"
+                  : "border border-transparent text-red-100 hover:bg-red-900 hover:text-white"
+              }`}
+            >
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-900 text-red-200">
+                <FaIcon icon={faSackDollar} className="h-4 w-4" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-bold leading-tight">
+                  Perbendaharaan
+                </span>
+                <span className="block truncate text-xs text-red-200">
+                  Kas, RAB, OFA & SPJ
+                </span>
+              </span>
+            </button>
+          </div>
+        ) : null}
+
+        <div>
+          <p className="px-2.5 pb-2 text-[11px] font-bold tracking-wider text-red-300 uppercase">
+            Ekosistem RisTI
+          </p>
+          <div className="space-y-1">
+            <Link
+              href={userRole === "admin" ? "/elearning/studio" : "/elearning"}
+              className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-xs sm:text-sm font-semibold text-red-100 transition-colors hover:bg-red-900 hover:text-white"
+            >
+              <FaIcon icon={faGraduationCap} className="h-4 w-4 text-red-200" />
+              {userRole === "admin" ? "Studio Admin E-Learning" : "Portal E-Learning"}
+            </Link>
+            <Link
+              href="/"
+              className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-xs sm:text-sm font-semibold text-red-100 transition-colors hover:bg-red-900 hover:text-white"
+            >
+              <FaIcon icon={faHouse} className="h-4 w-4 text-red-200" />
+              Website Utama RisTI
+            </Link>
+          </div>
+        </div>
+      </nav>
+
+      {/* User & Security Footer */}
+      <div className="border-t border-red-900 bg-red-950 p-3.5 space-y-2.5">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-red-900 border border-red-800 text-xs font-extrabold uppercase text-white">
+            {session.user.name.slice(0, 2)}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs sm:text-sm font-bold text-white">
+              {session.user.name}
+            </p>
+            <p className="truncate text-xs text-red-200">
+              {ROLE_LABELS[userRole] ?? userRole}
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setGlobalFeedback(null);
+              setPwdModalOpen(true);
+            }}
+            className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-red-800 bg-red-900 px-2.5 py-1.5 text-xs font-semibold text-red-50 transition-colors hover:bg-red-800"
+          >
+            <FaIcon icon={faKey} className="h-3 w-3" />
+            Ubah Sandi
+          </button>
+          <button
+            type="button"
+            onClick={() => setLogoutConfirmOpen(true)}
+            className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-red-800 bg-red-900 px-2.5 py-1.5 text-xs font-semibold text-red-50 transition-colors hover:bg-rose-800 hover:text-white"
+          >
+            <FaIcon icon={faRightFromBracket} className="h-3 w-3" />
+            Keluar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-screen bg-stone-100 text-stone-900">
+      {/* Desktop Sidebar */}
+      <aside className="hidden w-64 shrink-0 lg:block">
+        <div className="sticky top-0 h-screen">{sidebarContent}</div>
+      </aside>
+
+      {/* Mobile Slide-Over Sidebar */}
+      {mobileSidebarOpen ? (
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-stone-950/60"
+            onClick={() => setMobileSidebarOpen(false)}
+          />
+          <aside className="relative z-10 h-full w-72 max-w-[85vw] shadow-2xl">
+            {sidebarContent}
+          </aside>
+        </div>
+      ) : null}
+
+      {/* Main Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Sticky Bar (Flat Solid White + Breadcrumb Location & Access Badge) */}
+        <header className="sticky top-0 z-30 flex h-14 sm:h-16 items-center justify-between gap-3 border-b border-stone-200 bg-white px-4 sm:px-6">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Buka menu navigasi"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-stone-300 text-red-900 hover:bg-red-50 lg:hidden"
+            >
+              <FaIcon icon={faBars} className="h-4 w-4" />
+            </button>
+            <nav aria-label="Lokasi halaman" className="flex items-center gap-2 truncate text-xs sm:text-sm">
+              <span className="hidden sm:inline font-semibold text-stone-500">
+                {activeNavMeta ? "Sekretaris Umum" : "Bendahara Umum"}
+              </span>
+              <FaIcon
+                icon={faChevronRight}
+                className="hidden sm:inline-block h-3 w-3 text-stone-400"
+              />
+              <span className="truncate text-sm sm:text-base font-bold text-stone-900">
+                {activeNavMeta?.label ?? "Perbendaharaan Umum"}
+              </span>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold ${
+                canWriteSekum
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                  : "border-stone-300 bg-stone-100 text-stone-700"
+              }`}
+            >
+              <FaIcon icon={faLock} className="h-3 w-3" />
+              {canWriteSekum ? "Akses Tulis" : "Akses Baca"}
+            </span>
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-bold text-red-900">
+              <FaIcon icon={faUserShield} className="h-3 w-3" />
+              <span className="capitalize">{userRole}</span>
+            </span>
+          </div>
+        </header>
+
+        {/* Mobile Quick Horizontal Tab Switcher */}
+        <div className="flex gap-1.5 overflow-x-auto border-b border-stone-200 bg-white px-4 py-2 lg:hidden">
+          {SEKUM_NAV_ITEMS.map((item) => {
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => setActiveTab(item.key)}
+                className={`inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors ${
+                  active
+                    ? "border-red-900 bg-red-900 text-white"
+                    : "border-stone-200 bg-stone-50 text-stone-700 hover:border-red-900 hover:text-red-900"
+                }`}
+              >
+                <FaIcon icon={item.icon} className="h-3 w-3" />
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Workspace Body */}
+        <main id="main-content" className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 lg:p-7">
+          {!canWriteSekum && activeTab !== "bendum-placeholder" ? (
+            <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs sm:text-sm text-red-950">
+              Anda masuk sebagai <strong className="uppercase">{userRole}</strong> (Mode Baca
+              Sekretariat). Kewenangan pencatatan dan perubahan data kesekretariatan khusus{" "}
+              <strong>Sekretaris Umum</strong> dan <strong>Admin</strong>.
+            </div>
+          ) : null}
+
+          {activeTab === "ringkasan" ? (
+            <SekumOverviewTab
+              token={session.token}
+              canWrite={canWriteSekum}
+              onUnauthorized={handleUnauthorized}
+              onNavigate={handleNavigateSekum}
+            />
+          ) : null}
+
+          {activeTab === "proker-kegiatan" ? (
+            <SekumProkerKegiatanTab
+              token={session.token}
+              canWrite={canWriteSekum}
+              onUnauthorized={handleUnauthorized}
+              onOpenAbsensi={(kegiatanId) =>
+                handleNavigateSekum("absensi", { kegiatanId })
+              }
+            />
+          ) : null}
+
+          {activeTab === "persuratan" ? (
+            <SekumPersuratanTab
+              key={persuratanSubTab}
+              token={session.token}
+              canWrite={canWriteSekum}
+              initialSubTab={persuratanSubTab}
+              onUnauthorized={handleUnauthorized}
+            />
+          ) : null}
+
+          {activeTab === "absensi" ? (
+            <SekumAbsensiTab
+              token={session.token}
+              canWrite={canWriteSekum}
+              initialKegiatanId={targetKegiatanId}
+              onUnauthorized={handleUnauthorized}
+            />
+          ) : null}
+
+          {activeTab === "inventaris-pedoman" ? (
+            <SekumInventarisPedomanTab
+              token={session.token}
+              canWrite={canWriteSekum}
+              onUnauthorized={handleUnauthorized}
+            />
+          ) : null}
+
+          {activeTab === "bendum-placeholder" ? (
+            <div className={`${CARD_CLASS} p-6 sm:p-8 text-center space-y-3`}>
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-red-900 text-white">
+                <FaIcon icon={faSackDollar} className="h-5 w-5" />
+              </div>
+              <h2 className="text-lg sm:text-xl font-bold text-stone-900">
+                Modul UI Bendahara Umum (Tahap Berikutnya)
+              </h2>
+              <p className="mx-auto max-w-lg text-xs sm:text-sm text-stone-600 leading-relaxed">
+                Fondasi sistem desain Merah Maron tanpa gradasi, prinsip HCI 12 faktor, Skeleton,
+                FontAwesome, dan relasi <strong>Program Kerja</strong> dari Sekum siap dihubungkan
+                ke Kas Umum, RAB, OFA, dan SPJ PDF pada tahap berikutnya.
+              </p>
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("proker-kegiatan")}
+                  className={BTN_MAROON}
+                >
+                  Lihat Program Kerja Terhubung
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </main>
+      </div>
+
+      {/* Konfirmasi Keluar Sesi (HCI Error Prevention) */}
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title="Keluar dari Sesi Dashboard?"
+        description="Token sesi aktif akan dicabut dari server dan memori peramban akan dibersihkan demi keamanan akun."
+        confirmLabel="Ya, Keluar Sekarang"
+        danger={false}
+        onConfirm={() => void executeLogout()}
+        onCancel={() => setLogoutConfirmOpen(false)}
+      />
+
+      {/* Modal Ubah Kata Sandi */}
+      <ModalDialog
+        open={pwdModalOpen}
+        title="Ubah Kata Sandi Akun"
+        subtitle="Mengganti kata sandi mencabut seluruh sesi login lama demi keamanan akun."
+        icon={faKey}
+        maxWidthClass="max-w-md"
+        onClose={() => (pwdBusy ? undefined : setPwdModalOpen(false))}
+      >
+        <form onSubmit={handleChangePassword} className="space-y-4">
+          <FeedbackBanner
+            feedback={globalFeedback}
+            onDismiss={() => setGlobalFeedback(null)}
+          />
+          <div>
+            <label htmlFor="pwd-current" className={LABEL_CLASS}>
+              Kata Sandi Saat Ini *
+            </label>
+            <input
+              id="pwd-current"
+              required
+              autoFocus
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className={INPUT_CLASS}
+            />
+          </div>
+          <div>
+            <label htmlFor="pwd-new" className={LABEL_CLASS}>
+              Kata Sandi Baru (8–72 karakter) *
+            </label>
+            <input
+              id="pwd-new"
+              required
+              type="password"
+              minLength={8}
+              maxLength={72}
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className={INPUT_CLASS}
+            />
+          </div>
+          <div>
+            <label htmlFor="pwd-confirm" className={LABEL_CLASS}>
+              Ulangi Kata Sandi Baru *
+            </label>
+            <input
+              id="pwd-confirm"
+              required
+              type="password"
+              minLength={8}
+              maxLength={72}
+              autoComplete="new-password"
+              value={confirmNewPassword}
+              onChange={(e) => setConfirmNewPassword(e.target.value)}
+              className={INPUT_CLASS}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={pwdBusy}
+              onClick={() => setPwdModalOpen(false)}
+              className={BTN_SECONDARY}
+            >
+              Batal
+            </button>
+            <button type="submit" disabled={pwdBusy} className={BTN_MAROON}>
+              {pwdBusy ? <FaIcon icon={faSpinner} spin className="h-4 w-4" /> : null}
+              Simpan Kata Sandi
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+    </div>
   );
 }
