@@ -660,6 +660,19 @@ export interface AbsenLink {
   created_at: number;
 }
 
+export interface PublicAbsenInfo {
+  token: string;
+  kegiatan_id: number;
+  kegiatan_nama: string;
+  tanggal: string;
+  jam_mulai: string;
+  jam_selesai: string;
+  terbuka: boolean;
+  dibuka_pada_epoch: number;
+  berlaku_sampai_epoch: number;
+  sekarang_epoch: number;
+}
+
 export interface InventarisItem {
   id: number;
   kode: string;

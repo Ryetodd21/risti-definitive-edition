@@ -43,6 +43,7 @@ import type {
   ProfilOrganisasiPatch,
   ProgramItem,
   ProkerItem,
+  PublicAbsenInfo,
   RabRecord,
   RegisterPendaftarInput,
   RegisterPendaftarResult,
@@ -734,8 +735,14 @@ export async function listAdminInquiries(token: string): Promise<InquiryRecord[]
   return authedJson("/api/admin/inquiries?limit=100", token);
 }
 
-export async function listAdminProker(token: string): Promise<ProkerItem[]> {
-  return authedJson("/api/admin/proker?limit=100", token);
+export async function listAdminProker(
+  token: string,
+  filters: { status?: string; q?: string } = {},
+): Promise<ProkerItem[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
+  return authedJson(`/api/admin/proker?${params.toString()}`, token);
 }
 
 export async function createAdminProker(
@@ -778,8 +785,17 @@ export async function deleteAdminProker(
   return authedJson(`/api/admin/proker/${id}`, token, { method: "DELETE" });
 }
 
-export async function listAdminKegiatan(token: string): Promise<KegiatanItem[]> {
-  return authedJson("/api/admin/kegiatan?limit=100", token);
+export async function listAdminKegiatan(
+  token: string,
+  filters: { proker_id?: number; status?: string; q?: string; dari?: string; sampai?: string } = {},
+): Promise<KegiatanItem[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (filters.proker_id) params.set("proker_id", String(filters.proker_id));
+  if (filters.status) params.set("status", filters.status);
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
+  if (filters.dari) params.set("dari", filters.dari);
+  if (filters.sampai) params.set("sampai", filters.sampai);
+  return authedJson(`/api/admin/kegiatan?${params.toString()}`, token);
 }
 
 export async function createAdminKegiatan(
@@ -834,8 +850,16 @@ export async function deleteAdminKegiatan(
 // Phase 2: Sekum API (Persuratan, Template, Absensi/QR, Inventaris, Pedoman)
 // ---------------------------------------------------------------------------
 
-export async function listSuratMasuk(token: string): Promise<SuratMasukItem[]> {
-  return authedJson("/api/admin/surat-masuk?limit=100", token);
+export async function listSuratMasuk(
+  token: string,
+  filters: { status?: string; q?: string; dari?: string; sampai?: string } = {},
+): Promise<SuratMasukItem[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
+  if (filters.dari) params.set("dari", filters.dari);
+  if (filters.sampai) params.set("sampai", filters.sampai);
+  return authedJson(`/api/admin/surat-masuk?${params.toString()}`, token);
 }
 
 export async function createSuratMasuk(
@@ -860,7 +884,14 @@ export async function createSuratMasuk(
 export async function patchSuratMasuk(
   token: string,
   id: number,
-  input: { status?: string; klasifikasi?: string; isi?: string; file_id?: number | null },
+  input: {
+    pengirim?: string;
+    perihal?: string;
+    status?: string;
+    klasifikasi?: string;
+    isi?: string;
+    file_id?: number | null;
+  },
 ): Promise<SuratMasukItem> {
   return authedJson(`/api/admin/surat-masuk/${id}`, token, {
     method: "PATCH",
@@ -883,8 +914,16 @@ export async function createDisposisi(
   });
 }
 
-export async function listSuratKeluar(token: string): Promise<SuratKeluarItem[]> {
-  return authedJson("/api/admin/surat-keluar?limit=100", token);
+export async function listSuratKeluar(
+  token: string,
+  filters: { status?: string; q?: string; dari?: string; sampai?: string } = {},
+): Promise<SuratKeluarItem[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (filters.status) params.set("status", filters.status);
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
+  if (filters.dari) params.set("dari", filters.dari);
+  if (filters.sampai) params.set("sampai", filters.sampai);
+  return authedJson(`/api/admin/surat-keluar?${params.toString()}`, token);
 }
 
 export async function createSuratKeluar(
@@ -895,6 +934,8 @@ export async function createSuratKeluar(
     perihal: string;
     isi?: string;
     penandatangan?: string;
+    template_id?: number | null;
+    file_id?: number | null;
     status?: string;
   },
 ): Promise<SuratKeluarItem> {
@@ -907,7 +948,14 @@ export async function createSuratKeluar(
 export async function patchSuratKeluar(
   token: string,
   id: number,
-  input: { status?: string; isi?: string; penandatangan?: string; tujuan?: string; perihal?: string },
+  input: {
+    status?: string;
+    isi?: string;
+    penandatangan?: string;
+    tujuan?: string;
+    perihal?: string;
+    file_id?: number | null;
+  },
 ): Promise<SuratKeluarItem> {
   return authedJson(`/api/admin/surat-keluar/${id}`, token, {
     method: "PATCH",
@@ -917,9 +965,12 @@ export async function patchSuratKeluar(
 
 export async function getNomorSuratBerikutnya(
   token: string,
-  jenis = "keluar",
+  jenis: "masuk" | "keluar" = "keluar",
+  tanggal = "",
 ): Promise<{ jenis: string; nomor_berikutnya: string }> {
-  return authedJson(`/api/admin/surat/nomor-berikutnya?jenis=${encodeURIComponent(jenis)}`, token);
+  const params = new URLSearchParams({ jenis });
+  if (tanggal) params.set("tanggal", tanggal);
+  return authedJson(`/api/admin/surat/nomor-berikutnya?${params.toString()}`, token);
 }
 
 export async function listTemplateSurat(token: string): Promise<TemplateSuratItem[]> {
@@ -932,6 +983,17 @@ export async function createTemplateSurat(
 ): Promise<TemplateSuratItem> {
   return authedJson("/api/admin/template-surat", token, {
     method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function patchTemplateSurat(
+  token: string,
+  id: number,
+  input: { nama?: string; jenis?: string; isi?: string },
+): Promise<TemplateSuratItem> {
+  return authedJson(`/api/admin/template-surat/${id}`, token, {
+    method: "PATCH",
     body: JSON.stringify(input),
   });
 }
@@ -968,6 +1030,32 @@ export async function createAbsen(
   });
 }
 
+export async function patchAbsen(
+  token: string,
+  absenId: number,
+  input: { status?: string; waktu?: string },
+): Promise<AbsenItem> {
+  return authedJson(`/api/admin/absen/${absenId}`, token, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function getPublicAbsenInfo(token: string): Promise<PublicAbsenInfo> {
+  return fetchJson<PublicAbsenInfo>(`/api/absen/${encodeURIComponent(token)}`);
+}
+
+export async function submitPublicAbsen(
+  token: string,
+  input: { nama: string; status?: string },
+): Promise<AbsenItem> {
+  return fetchJson<AbsenItem>(`/api/absen/${encodeURIComponent(token)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
 export async function getRekapAbsen(token: string, kegiatanId: number): Promise<RekapAbsen> {
   return authedJson(`/api/admin/kegiatan/${kegiatanId}/absen/rekap`, token);
 }
@@ -987,8 +1075,15 @@ export async function createAbsenQr(
   });
 }
 
-export async function listInventaris(token: string): Promise<InventarisItem[]> {
-  return authedJson("/api/admin/inventaris?limit=100", token);
+export async function listInventaris(
+  token: string,
+  filters: { kategori?: string; kondisi?: string; q?: string } = {},
+): Promise<InventarisItem[]> {
+  const params = new URLSearchParams({ limit: "100" });
+  if (filters.kategori) params.set("kategori", filters.kategori);
+  if (filters.kondisi) params.set("kondisi", filters.kondisi);
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
+  return authedJson(`/api/admin/inventaris?${params.toString()}`, token);
 }
 
 export async function createInventaris(
@@ -1068,6 +1163,17 @@ export async function createPedoman(
 ): Promise<PedomanItem> {
   return authedJson("/api/admin/pedoman", token, {
     method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function patchPedoman(
+  token: string,
+  id: number,
+  input: { judul?: string; kategori?: string; file_id?: number | null; tanggal_berlaku?: string },
+): Promise<PedomanItem> {
+  return authedJson(`/api/admin/pedoman/${id}`, token, {
+    method: "PATCH",
     body: JSON.stringify(input),
   });
 }
